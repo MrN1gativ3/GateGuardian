@@ -1,74 +1,63 @@
-#include <bpf/bpf.h>
+#include "vmlinux.h"
+#include "../include/events.h"
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_tracing.h>
-#include <bpf/bpf_tracing.h>
+#include <bpf/bpf_core_read.h>
 
 
 /** 
-    This will monitor all the events related to file e.g create, wirte, read...
+  This is ring buffer map to store the event from the kernel bufer dispatch 
  **/ 
- 
-enum file_event_type{
-    FILE_CRATE,
-    FILE_OPEN,
-    FILE_READ,
-    FILE_WRITE,
-    FILE_DELETE,
-    FILE_RENAME,
-    FILE_LINK,
-    FILE_SYMLINK,
-    FILE_CHMOD,
-    FILE_CHOWN,
-};
 
-struct file_event {
-    u64 timestamp;
+struct {
+    __uint(type, BPF_MAP_TYPE_RINGBUF);
+    __uint(max_entries, 256 * 1024);
+} eventsBuffer SEC(".maps");
 
-    u32 pid;
-    u32 gid;
-    u32 uid;
-    u32 tgid;
+// In the funciton name f will denote the `file` and d will denote the `directory` its just for ease 
 
-    char cmd[16];
-    char path[256];
-    char new_path[256];
+SEC("lsm/file_open")
+int BPF_PROG(file_open, struct file *file){
+    struct file_event *event;
 
-    u64 inode;
-    u64 dev;
+    // reserving ring buffer space for the file_event structure 
+    event = bpf_ringbuf_reserve(&eventsBuffer, sizeof(*event), 0);
 
-    u32 flags;
-    u32 mode;
+    if(!event){
+        return 0;
+    }
 
-    enum file_event_type type;
-};
+    // setting the event type 
+    event->type = FILE_OPEN;
 
 
-// Directory Operation 
-SEC("lms/path_mkdir")
-SEC("lms/path_rmdir")
-SEC("lms/inode_mkdir")
-SEC("lms/inode_rmdir")
-// File Creation
-SEC("lms/inode_create")
-SEC("lms/inode_mknod")
-SEC("lms/path_mknod")
-// File Deletion
-SEC("lms/path_unlink")
-SEC("lms/inode_unlink")
-// Hardlink
-SEC("lms/path_link")
-SEC("lms/inode_link")
-// Symlink
-SEC("lms/path_symlink")
-SEC("lms/inode_symlink")
-// Rename
-SEC("lms/path_rename")
-SEC("lms/inode_rename")
-// Read
-SEC("lms/inode_readlink")
-// Open
-SEC("lms/file_open")
-// Permission
-SEC("lms/path_chmod")
-SEC("lms/path_chown")
+    // fucntion call to get uid, gid, pid, tgid of the process its get the 64 bit value were the first half is gid, tgig  and the other half carries the 32 bit value of uid, pid 
+    u64 pid_tgid = bpf_get_current_pid_tgid();
+    u64 uid_gid = bpf_get_current_uid_gid();
+    bpf_get_current_comm(&event->comm, sizeof(event->comm));
+  
+    event->pid = (u32)pid_tgid;
+    event->tgid = pid_tgid >> 32;
+    event->uid = (u32)uid_gid;
+    event->gid = uid_gid >> 32;
+    event->timestamp = bpf_ktime_get_ns();
+  
+     
+    struct dentry *dentry = BPF_CORE_READ(file, f_path.dentry);
 
+    struct qstr qstr_name = BPF_CORE_READ(dentry, d_name);
+
+    int ret = bpf_probe_read_kernel_str(event->file_name, sizeof(event->file_name), qstr_name.name);
+   
+    if (ret < 0) {
+        bpf_ringbuf_discard(event, 0);
+        return 0;
+    }
+
+    bpf_ringbuf_submit(event, 0);
+    return 0;
+    
+}
+
+
+char LICENSE[] SEC("license") = "GPL";

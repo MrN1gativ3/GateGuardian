@@ -124,25 +124,147 @@ static int event_handler(void *ctx, void *data, size_t len)
     struct file_event *event = data;
 
 
-    /*
-     * Print the basic file-open information collected by the
-     * BPF program.
-     */
-    printf("Open PID=[%d] COMM=[%s], FILE=[%s] PATH=[%s]\n",
+    switch (event->type) {
+
+    case FILE_OPEN:
+        printf("OPEN PID=[%u] COMM=[%s], FILE=[%s] PATH=[%s] DEV=[%llu] MODE=[%u]\n",
+               event->pid,
+               event->comm,
+               event->file_name,
+               event->path,
+               event->dev,
+               event->mode);
+        break;
+
+
+
+    case FILE_READ:
+        printf("READ PID=[%u] COMM=[%s] FILE=[%s] PATH=[%s]\n",
            event->pid,
            event->comm,
            event->file_name,
            event->path);
 
+        printf("\n");
+        break;
 
-    /*
-     * Decode the raw kernel open flags into readable names.
-     */
-    print_open_flags(event->flags);
+    case FILE_WRITE:
+        printf("WRITE PID=[%u] COMM=[%s] FILE=[%s] PATH=[%s]\n",
+           event->pid,
+           event->comm,
+           event->file_name,
+           event->path);
 
-    printf("\n");
+        printf("\n");
+        break;
+
+
+    case FILE_CREATE:
+        printf("CREATE PID=[%u] COMM=[%s], FILE=[%s] PATH=[%s/%s] DEV=[%llu] MODE=[%u]\n",
+               event->pid,
+               event->comm,
+               event->file_name,
+               event->path,
+               event->file_name,
+               event->dev,
+               event->mode);
+
+        printf("\n");
+        break;
+
+
+    case FILE_DELETE:
+        printf("DELETE PID=[%u] COMM=[%s], FILE=[%s] PATH=[%s/%s]\n",
+               event->pid,
+               event->comm,
+               event->file_name,
+               event->path,
+               event->file_name);
+
+        printf("\n");
+        break;
+        
+
+    case FILE_RENAME:
+        printf("RENAME PID=[%u] COMM=[%s] OLD_FILE=[%s] OLD_PATH=[%s] NEW_FILE=[%s] NEW_PATH=[%s]\n",
+               event->pid,
+               event->comm,
+               event->file_name,
+               event->path,
+               event->new_file_name,
+               event->new_path);
+
+
+        printf("\n");
+        break;
+
+
+    case DIR_DELETE:
+        printf("DIR_DELETE PID=[%u] COMM=[%s] DIR_NAME=[%s] PATH=[%s]\n",
+               event->pid,
+               event->comm,
+               event->file_name,
+               event->path);
+
+        printf("\n");
+        break;
+
+
+    case FILE_LINK:
+        printf("LINK PID=[%u] COMM=[%s] FILE=[%s] PATH=[%s] NEW_FILE=[%s]\n",
+               event->pid,
+               event->comm,
+               event->file_name,
+               event->path,
+               event->new_file_name);
+
+        printf("\n");
+        break;
+    
+    
+    case FILE_SYMLINK:
+        printf("SYMLINK PID=[%u] COMM=[%s] LINK=[%s] PATH=[%s] TARGET=[%s]\n",
+               event->pid,
+               event->comm,
+               event->file_name,
+               event->path,
+               event->new_path);
+
+        printf("\n");
+        break;
+
+
+    case FILE_CHMOD:
+        printf("CHMOD PID=[%u] COMM=[%s] PATH=[%s] MODE=[%u]\n",
+               event->pid,
+               event->comm,
+               event->path,
+               event->mode);
+
+        printf("\n");
+        break;
+
+
+    case FILE_CHOWN:
+        printf("CHOWN PID=[%u] COMM=[%s] PATH=[%s] UID=[%u] GID=[%u]\n",
+               event->pid,
+               event->comm,
+               event->path,
+               event->mode,
+               event->flags);
+
+        printf("\n");
+        break;
+
+
+
+    default:
+        printf("UNKNOWN TYPE=[%d]\n", event->type);
+        break;
+}
 
     return 0;
+        
 }
 
 
@@ -190,10 +312,23 @@ int main()
      * Find our file_open BPF program by the name generated
      * from the BPF source.
      */
-    struct bpf_program *prog =
-        bpf_object__find_program_by_name(obj, "file_open");
+    struct bpf_program *prog = bpf_object__find_program_by_name(obj, "file_open");
+    struct bpf_program *prog2 = bpf_object__find_program_by_name(obj, "file_permission");
+    struct bpf_program *prog3 = bpf_object__find_program_by_name(obj, "path_mknod");
+    struct bpf_program *prog4 = bpf_object__find_program_by_name(obj, "path_unlink");
+    struct bpf_program *prog5 = bpf_object__find_program_by_name(obj, "path_rename");
+    struct bpf_program *prog6 = bpf_object__find_program_by_name(obj, "path_mkdir");
+    struct bpf_program *prog7 = bpf_object__find_program_by_name(obj, "path_rmdir");
+    struct bpf_program *prog8 = bpf_object__find_program_by_name(obj, "path_symlink");
+    struct bpf_program *prog9 = bpf_object__find_program_by_name(obj, "path_link");
+    struct bpf_program *prog10 = bpf_object__find_program_by_name(obj, "path_chmod");
+    struct bpf_program *prog11 = bpf_object__find_program_by_name(obj, "path_chown");
 
-    if (!prog) {
+
+
+
+
+    if (!prog || !prog2 || !prog3 || !prog4 ||!prog5 || !prog6 || !prog7 || !prog8 ||  !prog9 || !prog10 || !prog11 ) {
         fprintf(stderr, "Program not found\n");
         return 1;
     }
@@ -209,13 +344,68 @@ int main()
      * libbpf attaches it to the LSM file_open hook.
      */
     struct bpf_link *link = bpf_program__attach(prog);
+    struct bpf_link *link2 = bpf_program__attach(prog2);
+    struct bpf_link *link3 = bpf_program__attach(prog3);
+    struct bpf_link *link4 = bpf_program__attach(prog4);
+    struct bpf_link *link5 = bpf_program__attach(prog5);
+    struct bpf_link *link6 = bpf_program__attach(prog6);
+    struct bpf_link *link7 = bpf_program__attach(prog7);
+    struct bpf_link *link8 = bpf_program__attach(prog8);
+    struct bpf_link *link9 = bpf_program__attach(prog9);
+    struct bpf_link *link10 = bpf_program__attach(prog10);
+    struct bpf_link *link11 = bpf_program__attach(prog11);
 
     if (!link) {
-        fprintf(stderr, "Failed to attach\n");
+        fprintf(stderr, "Failed to attach file_open\n");
         return 1;
     }
 
+    if (!link2) {
+        fprintf(stderr, "Failed to attach permession\n");
+        return 1;
+    }
+    if (!link3) {
+        fprintf(stderr, "Failed to attach path_mknod\n");
+        return 1;
+    }
+    if (!link4) {
+        fprintf(stderr, "Failed to attach path_unlink\n");
+        return 1;
+    }
+    if (!link5) {
+        fprintf(stderr, "Failed to attach path_rename\n");
+        return 1;
+    }
 
+    if (!link6) {
+        fprintf(stderr, "Failed to attach path_mkdir\n");
+        return 1;
+    }
+
+    if (!link7) {
+        fprintf(stderr, "Failed to attach path_rmdir\n");
+        return 1;
+    }
+
+    if (!link8) {
+        fprintf(stderr, "Failed to attach path_symlink\n");
+        return 1;
+    }
+    
+    if (!link9) {
+        fprintf(stderr, "Failed to attach path_link\n");
+        return 1;
+    }
+
+    if (!link10) {
+        fprintf(stderr, "Failed to attach path_chmod\n");
+        return 1;
+    }
+
+    if (!link11) {
+        fprintf(stderr, "Failed to attach path_chown\n");
+        return 1;
+    }
     /*
      * Find the ring-buffer map created by the BPF program.
      *
@@ -276,5 +466,15 @@ int main()
      * completeness if the loop is later changed to terminate.
      */
     bpf_link__destroy(link);
+    bpf_link__destroy(link2);
+    bpf_link__destroy(link3);
+    bpf_link__destroy(link4);
+    bpf_link__destroy(link5);
+    bpf_link__destroy(link6);
+    bpf_link__destroy(link7);
+    bpf_link__destroy(link8);
+    bpf_link__destroy(link9);
+    bpf_link__destroy(link10);
+    bpf_link__destroy(link11);
     bpf_object__close(obj);
 }

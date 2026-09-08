@@ -52,5 +52,30 @@ struct file_event {
     enum file_event_type type;
 };
 
+enum process_event_type {
+    PROCESS_FORK = 0,
+    PROCESS_EXEC = 1,
+    PROCESS_EXIT = 2,
+};
+
+struct process_event {
+    uint64_t timestamp;
+
+    uint32_t pid;
+    uint32_t ppid;
+
+    uint32_t tgid;
+    uint32_t uid;
+    uint32_t gid;
+
+    uint32_t exit_code;
+
+    char comm[16];
+    char parent_comm[16];
+
+    char filename[256];
+
+    enum process_event_type type;
+};
 
 #endif

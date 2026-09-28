@@ -40,3 +40,10 @@ GateGuardian is currently focused on building the core telemetry and event colle
 ## Status
 
 GateGuardian is under active development and is **not production-ready**.lopment and is not production-ready.
+
+## 📺 Follow the Development
+
+I stream the development of GateGuardian live — come watch the code being written, ask questions, and help shape the project.
+
+[![YouTube](https://img.shields.io/badge/YouTube-@mrn1gativ3-FF0000?style=for-the-badge&logo=youtube&logoColor=white)](https://www.youtube.com/@mrn1gativ3)
+[![Twitch](https://img.shields.io/badge/Twitch-n1gativ3-9146FF?style=for-the-badge&logo=twitch&logoColor=white)](https://www.twitch.tv/n1gativ3)

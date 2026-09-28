@@ -1,4 +1,12 @@
-# GateGuardian 
+<div align="center">
+
+# GateGuardian
+
+[![YouTube](https://img.shields.io/badge/YouTube-@mrn1gativ3-FF0000?style=for-the-badge&logo=youtube&logoColor=white)](https://www.youtube.com/@mrn1gativ3)
+[![Twitch](https://img.shields.io/badge/Twitch-n1gativ3-9146FF?style=for-the-badge&logo=twitch&logoColor=white)](https://www.twitch.tv/n1gativ3)
+
+</div>
+
 GateGuardian is a Linux Endpoint Detection and Response (EDR) project built using eBPF and libbpf.
 The project is focused on collecting low-level Linux system telemetry and using that telemetry to detect suspicious and malicious behavior.
 
@@ -6,8 +14,8 @@ The project is focused on collecting low-level Linux system telemetry and using 
 
 I stream the development of GateGuardian live — come watch the code being written, ask questions, and help shape the project.
 
-[![YouTube](https://img.shields.io/badge/YouTube-@mrn1gativ3-FF0000?style=for-the-badge&logo=youtube&logoColor=white)](https://www.youtube.com/@mrn1gativ3)
-[![Twitch](https://img.shields.io/badge/Twitch-n1gativ3-9146FF?style=for-the-badge&logo=twitch&logoColor=white)](https://www.twitch.tv/n1gativ3)
+- YouTube: https://www.youtube.com/@mrn1gativ3
+- Twitch: https://www.twitch.tv/n1gativ3
 
 ## Status & Planned
 
@@ -47,3 +55,11 @@ GateGuardian is currently focused on building the core telemetry and event colle
 - Single-node deployment
 - Multi-node deployment
 - Centralized management
+
+## Build & Run
+
+🚧 **Coming soon.** Build and run instructions will be added once GateGuardian reaches a stage where it can actually be used end to end — until then, treat this repository as a work in progress rather than something you can deploy.
+
+## License
+
+Released under the [GNU General Public License v2.0](LICENSE).

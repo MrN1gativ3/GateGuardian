@@ -2,9 +2,20 @@
 GateGuardian is a Linux Endpoint Detection and Response (EDR) project built using eBPF and libbpf.
 The project is focused on collecting low-level Linux system telemetry and using that telemetry to detect suspicious and malicious behavior.
 
-🚧 Status: Under active development 
+## 📺 Follow the Development
+
+I stream the development of GateGuardian live — come watch the code being written, ask questions, and help shape the project.
+
+[![YouTube](https://img.shields.io/badge/YouTube-@mrn1gativ3-FF0000?style=for-the-badge&logo=youtube&logoColor=white)](https://www.youtube.com/@mrn1gativ3)
+[![Twitch](https://img.shields.io/badge/Twitch-n1gativ3-9146FF?style=for-the-badge&logo=twitch&logoColor=white)](https://www.twitch.tv/n1gativ3)
+
+## Status & Planned
+
+🚧 Status: Under active development.
 
 GateGuardian is currently focused on building the core telemetry and event collection layer. Detection, correlation, and response capabilities are being developed incrementally.
+
+**Current state:**
 
 - eBPF-based sensor
 - libbpf loader
@@ -22,7 +33,7 @@ GateGuardian is currently focused on building the core telemetry and event colle
   - mkdir / rmdir
   - chmod / chown
 
-## Planned
+**Planned:**
 
 - Syscall monitoring
 - Network monitoring
@@ -36,14 +47,3 @@ GateGuardian is currently focused on building the core telemetry and event colle
 - Single-node deployment
 - Multi-node deployment
 - Centralized management
-
-## Status
-
-GateGuardian is under active development and is **not production-ready**.lopment and is not production-ready.
-
-## 📺 Follow the Development
-
-I stream the development of GateGuardian live — come watch the code being written, ask questions, and help shape the project.
-
-[![YouTube](https://img.shields.io/badge/YouTube-@mrn1gativ3-FF0000?style=for-the-badge&logo=youtube&logoColor=white)](https://www.youtube.com/@mrn1gativ3)
-[![Twitch](https://img.shields.io/badge/Twitch-n1gativ3-9146FF?style=for-the-badge&logo=twitch&logoColor=white)](https://www.twitch.tv/n1gativ3)

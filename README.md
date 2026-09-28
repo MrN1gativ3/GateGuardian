@@ -20,8 +20,8 @@ GateGuardian is currently focused on building the core telemetry and event colle
 - eBPF-based sensor
 - libbpf loader
 - Ring buffer event transport
-- Process monitoring — **⏳in progress**
-- File monitoring — **✅Done**
+- Process monitoring  **⏳in progress**
+- File monitoring  **✅Done**
   - open
   - read
   - write

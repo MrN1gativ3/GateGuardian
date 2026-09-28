@@ -1,9 +1,9 @@
 <div align="center">
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/logo_dark.png">
-  <source media="(prefers-color-scheme: light)" srcset="assets/logo_light.png">
-  <img src="assets/logo_light.png" alt="GateGuardian logo" width="360">
+  <source media="(prefers-color-scheme: dark)" srcset="assets/logo_mark_dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="assets/logo_mark_light.png">
+  <img src="assets/logo_mark_light.png" alt="GateGuardian shield logo" width="260">
 </picture>
 
 # GateGuardian

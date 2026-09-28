@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="assets/logo.jpg" alt="GateGuardian logo" width="440">
+
 # GateGuardian
 
 [![YouTube](https://img.shields.io/badge/YouTube-@mrn1gativ3-FF0000?style=for-the-badge&logo=youtube&logoColor=white)](https://www.youtube.com/@mrn1gativ3)

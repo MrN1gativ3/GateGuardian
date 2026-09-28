@@ -1,0 +1,15 @@
+# Private notes / session context (never committed)
+notes/
+
+# Build artifacts
+*.o
+agent/loader/loader
+agent/loader/file_event_loader
+agent/loader/a.out
+*.out
+
+# Editor / OS noise
+*.swp
+*~
+.vscode/
+.idea/

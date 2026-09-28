@@ -174,7 +174,7 @@ int main(void)
     }
 
 
-    printf("LINxEDR process monitor started...\n");
+    printf("GateGuardian process monitor started...\n");
 
 
     /*

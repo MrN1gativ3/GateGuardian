@@ -1,0 +1,61 @@
+#include "../include/events.h"
+#include "output.h"
+#include "file_events.h"
+#include "normalize.h"
+#include "enrichment.h"
+#include <errno.h>
+#include <inttypes.h>
+#include <stdio.h>
+
+int file_event_handler(void *ctx, void *data, size_t len)
+{
+    struct enrichment_cache *enrichment = ctx;
+    if (len != sizeof(struct file_event)) {
+        fprintf(stderr, "Invalid file record size: %zu\n", len);
+        return -EINVAL;
+    }
+    /* Validate the shared layout before accessing any record fields. */
+    const struct file_event *event = data;
+    struct normalized_event normalized;
+    if (normalize_file_event(event, &normalized)) {
+        fprintf(stderr, "Invalid file event type: %u\n", event->type);
+        return -EINVAL;
+    }
+    static const char *names[] = {
+        "UNKNOWN", "OPEN", "READ_CHECK", "WRITE_CHECK", "DELETE", "RENAME",
+        "LINK", "SYMLINK", "CHMOD", "CHOWN", "CREATE", "MKDIR", "RMDIR", "TRUNCATE"
+    };
+    const char *name = event->type < sizeof(names) / sizeof(names[0]) ? names[event->type] : "UNKNOWN";
+    printf("%s ATTEMPT MONOTONIC_NS=[%" PRIu64 "] "
+           "PID=[%u] TGID=[%u] UID=[%u] GID=[%u] "
+           "PRIOR_LSM_RET=[%d] CAPTURE_ERRORS=[%u] "
+           "INODE=[%" PRIu64 "] DEV=[%" PRIu64 "] "
+           "FLAGS=[0x%x] MODE=[%o] RENAME_FLAGS=[0x%x] RDEV=[%u]",
+           name, event->timestamp, event->pid, event->tgid, event->uid, event->gid,
+           event->lsm_ret, event->capture_errors, event->inode, event->dev,
+           event->flags, event->mode, event->rename_flags, event->rdev);
+
+    print_text_field("COMM", event->comm, sizeof(event->comm));
+    print_text_field("PATH", event->path, sizeof(event->path));
+    print_text_field("NAME", event->file_name, sizeof(event->file_name));
+    print_text_field("NEW_PATH", event->new_path, sizeof(event->new_path));
+    print_text_field("NEW_NAME", event->new_file_name, sizeof(event->new_file_name));
+
+    if (event->type == FILE_CHOWN) {
+        /* UINT32_MAX is the kernel's "leave this ownership unchanged" value. */
+        if (event->new_uid == UINT32_MAX)
+            printf(" NEW_UID=[unchanged]");
+        else
+            printf(" NEW_UID=[%u]", event->new_uid);
+        if (event->new_gid == UINT32_MAX)
+            printf(" NEW_GID=[unchanged]");
+        else
+            printf(" NEW_GID=[%u]", event->new_gid);
+    }
+    printf(" PROCESS_START_NS=[%" PRIu64 "] SOURCE=[%s] OUTCOME=[%s]",
+           normalized.process_start_ns, event_source_name(normalized.source),
+           event_outcome_name(normalized.outcome));
+    print_enrichment(enrichment, &normalized);
+    putchar('\n');
+    return ferror(stdout) ? -EIO : 0;
+}

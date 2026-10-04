@@ -34,28 +34,31 @@ GateGuardian is currently focused on building the core telemetry and event colle
 - eBPF-based sensor
 - libbpf loader
 - Ring buffer event transport
-- Process monitoring  **⏳in progress**
+- Process monitoring  **✅Done**
+  - fork, exec, exit, credentials, and thread lifecycle
+  - executable-memory and process-access activity
+  - optional anonymous-memory execution blocking
 - File monitoring  **✅Done**
-  - open
-  - read
-  - write
-  - create
-  - delete
-  - rename
-  - hard link
-  - symbolic link
-  - mkdir / rmdir
-  - chmod / chown
+  - open, read, write, create, delete, rename
+  - hard link, symbolic link
+  - mkdir / rmdir, chmod / chown
+- Network monitoring  **✅Core complete**
+  - IPv4 / IPv6 bind, connect, and accept
+- Unified collector and event normalization  **✅Done**
+- Process identity enrichment  **✅Core complete**
+- Detection and correlation  **✅Core complete**
+  - process execution, memory, and process-access rules
+  - cross-sensor memory-execution and network rules
+- Alerting  **✅Done**
+- Response  **⏳Limited**
+  - optional anonymous-memory execution policy
 
 **Planned:**
 
 - Syscall monitoring
-- Network monitoring
-- Event correlation
-- Detection engine
-- Rule engine
-- Alerting
-- Blocking / response
+- Network traffic and DNS visibility
+- File detection rules and broader detection coverage
+- General response actions
 - Process tree
 - Event storage
 - Single-node deployment

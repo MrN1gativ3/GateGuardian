@@ -1,0 +1,16 @@
+#ifndef GATEGUARDIAN_NETWORK_EVENTS_H
+#define GATEGUARDIAN_NETWORK_EVENTS_H
+
+#include <stddef.h>
+
+struct detector;
+struct enrichment_cache;
+
+struct network_event_context {
+    struct detector *detector;
+    struct enrichment_cache *enrichment;
+};
+
+int network_event_handler(void *ctx, void *data, size_t len);
+
+#endif

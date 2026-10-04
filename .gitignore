@@ -1,5 +1,6 @@
 # Private notes / session context (never committed)
 notes/
+tests/
 
 # Build artifacts
 *.o

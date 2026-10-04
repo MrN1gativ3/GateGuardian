@@ -1,0 +1,59 @@
+#ifndef GATEGUARDIAN_ENRICHMENT_H
+#define GATEGUARDIAN_ENRICHMENT_H
+
+#include "../include/events.h"
+#include "normalize.h"
+
+#include <stdbool.h>
+
+#define ENRICHMENT_PROCESS_CAPACITY 256
+#define ENRICHMENT_EXECUTABLE_CAPACITY 512
+
+enum enrichment_source {
+    ENRICHMENT_SOURCE_EVENT,
+    ENRICHMENT_SOURCE_PROC,
+};
+
+struct process_identity {
+    uint64_t process_start_ns;
+    uint64_t parent_start_ns;
+    uint64_t identity_since_ns;
+    uint64_t last_seen_ns;
+    uint64_t executable_inode;
+    uint64_t executable_dev;
+    uint32_t tgid;
+    uint32_t parent_tgid;
+    uint32_t exec_flags;
+    uint32_t capture_errors;
+    enum enrichment_source source;
+    char comm[16];
+    char executable[ENRICHMENT_EXECUTABLE_CAPACITY];
+    char executable_name[256];
+};
+
+struct enrichment_cache {
+    struct process_identity processes[ENRICHMENT_PROCESS_CAPACITY];
+    uint64_t hits;
+    uint64_t misses;
+    uint64_t updates;
+    uint64_t evictions;
+    uint64_t stale_events;
+    uint64_t truncations;
+    uint64_t proc_attempts;
+    uint64_t proc_loaded;
+    uint64_t proc_rejected;
+    uint32_t clock_ticks_per_second;
+    bool proc_enabled;
+};
+
+/* One collector thread owns the table; TGID plus birth time prevents PID reuse
+ * from attaching an old executable identity to a new process. */
+void enrichment_observe_process(struct enrichment_cache *cache,
+                                const struct process_event *event);
+int enrichment_enable_proc(struct enrichment_cache *cache);
+const struct process_identity *enrichment_lookup(struct enrichment_cache *cache,
+                                                 const struct normalized_event *event);
+void print_enrichment(struct enrichment_cache *cache,
+                      const struct normalized_event *event);
+
+#endif

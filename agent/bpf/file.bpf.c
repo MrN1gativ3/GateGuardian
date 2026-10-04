@@ -1,886 +1,346 @@
 #include "vmlinux.h"
 #include "../include/events.h"
-
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_tracing.h>
 #include <bpf/bpf_core_read.h>
 
 #define MAY_WRITE 0x02
-#define MAY_READ  0x04
+#define MAY_READ 0x04
 
+/* Kernel producers submit records here; the userspace loader consumes them. */
 struct {
     __uint(type, BPF_MAP_TYPE_RINGBUF);
-    __uint(max_entries, 256 * 1024);
+    /* 4096-byte paths make records ~8.8 KiB. Desktop startup bursts exceeded
+     * 4 MiB in live checks; 16 MiB holds roughly 1,900 queued records. */
+    __uint(max_entries, 16 * 1024 * 1024);
 } eventsBuffer SEC(".maps");
 
+/* Keep statistics per CPU so producers do not share one hot counter. */
+struct {
+    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+    __uint(max_entries, FILE_STAT_COUNT);
+    __type(key, __u32);
+    __type(value, __u64);
+} fileStats SEC(".maps");
 
-/*
- * Linux 6.12+
- *
- * Resolve struct path -> full pathname.
- *
- * This kfunc is specifically available to BPF LSM programs.
- * It allows us to convert the kernel's struct path into a
- * human-readable filesystem path.
- */
-extern int bpf_path_d_path(const struct path *path, char *buf, size_t buf__sz) __ksym;
+/* The collector must not generate telemetry from its own output writes. */
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, __u32);
+} ignoredTgid SEC(".maps");
 
-// lsm hooks 
-SEC("lsm/file_open")
-int BPF_PROG(file_open, struct file *file)
+/* Requires Linux 6.12+ and BPF LSM. */
+extern int bpf_path_d_path(const struct path *path, char *buffer, size_t buf__sz) __ksym;
+
+static __always_inline void count_stat(__u32 key)
 {
-    struct file_event *event;
+    __u64 *value = bpf_map_lookup_elem(&fileStats, &key);
+    if (value)
+        (*value)++;
+}
 
-    
-     // Reserve space in the ring buffer for one file event.
-     // If the buffer is full, reservation will fail.
-   
-    event = bpf_ringbuf_reserve(&eventsBuffer, sizeof(*event), 0 );
+static __always_inline int read_process_start(__u64 *start)
+{
+    struct task_struct *task = (void *)bpf_get_current_task_btf();
+    struct task_struct *leader = NULL;
+    if (BPF_CORE_READ_INTO(&leader, task, group_leader) || !leader)
+        return -1;
+    return BPF_CORE_READ_INTO(start, leader, start_boottime);
+}
 
-    if (!event)
-        return 0;
-
-
-    // Identify this event as a file-open operation.
-    event->type = FILE_OPEN;
-
-
-    // Get the process/thread ID and the user/group ID.
-    // The returned values contain two 32-bit IDs packed into one 64-bit value.
-    __u64 pid_tgid = bpf_get_current_pid_tgid();
-    __u64 uid_gid  = bpf_get_current_uid_gid();
-
-    event->pid  = (__u32)pid_tgid;
-    event->tgid = (__u32)(pid_tgid >> 32);
-
-    event->uid  = (__u32)uid_gid;
-    event->gid  = (__u32)(uid_gid >> 32);
-
-
-   
-    // Get the current process name (comm).
-    // This is useful for identifying which process generated the event.
-     
-    bpf_get_current_comm(&event->comm, sizeof(event->comm));
-    
-     // Store the event timestamp using the kernel's monotonic clock.
-     // The value is returned in nanoseconds.
-   
+/* Reserve and initialize once; callers only fill operation-specific fields. */
+static __always_inline struct file_event *reserve_event(__u32 type, int ret)
+{
+    __u64 ids = bpf_get_current_pid_tgid();
+    __u32 key = 0;
+    __u32 *ignored = bpf_map_lookup_elem(&ignoredTgid, &key);
+    if (ignored && *ignored && *ignored == (__u32)(ids >> 32))
+        return NULL;
+    struct file_event *event = bpf_ringbuf_reserve(&eventsBuffer, sizeof(*event), 0);
+    if (!event) {
+        count_stat(FILE_STAT_BUFFER_FULL);
+        return NULL;
+    }
+    /* Volatile stores prevent clang lowering this large clear to memset. */
+    _Static_assert(sizeof(*event) % sizeof(__u64) == 0, "event alignment");
+    volatile __u64 *words = (volatile __u64 *)event;
+    for (__u32 i = 0; i < sizeof(*event) / sizeof(*words); i++)
+        words[i] = 0;
+    /* Helpers pack two 32-bit IDs: thread/user low, process/group high. */
+    event->pid = (__u32)ids;
+    event->tgid = ids >> 32;
+    ids = bpf_get_current_uid_gid();
+    event->uid = (__u32)ids;
+    event->gid = ids >> 32;
     event->timestamp = bpf_ktime_get_ns();
+    if (read_process_start(&event->process_start_ns) ||
+        bpf_get_current_comm(event->comm, sizeof(event->comm)))
+        event->capture_errors |= FILE_METADATA_ERROR;
+    event->type = type;
+    event->lsm_ret = ret;
+    return event;
+}
 
-
-     // ----------------------------------------------------
-     // FULL PATH
-     // ----------------------------------------------------
-
-    // Convert file->f_path into a complete filesystem path.
-    // The result is written directly into the event buffer.
-    int path_ret = bpf_path_d_path(&file->f_path,event->path, sizeof(event->path));
-
-    if (path_ret < 0) {
-        bpf_ringbuf_discard(event, 0);
-        return 0;
+/* Retain the event on path failure; an empty field plus its error bit is explicit. */
+static __always_inline void capture_path(struct file_event *event,
+                                         const struct path *path, bool destination)
+{
+    char *buffer = destination ? event->new_path : event->path;
+    if (bpf_path_d_path(path, buffer, sizeof(event->path)) < 0) {
+        buffer[0] = '\0';
+        event->capture_errors |= destination ? FILE_NEW_PATH_ERROR : FILE_PATH_ERROR;
     }
+}
 
-
-     // ----------------------------------------------------
-     // FILE NAME
-     // ----------------------------------------------------
-
-    // struct qstr contains the dentry's filename and its length.
-    // We first copy the qstr structure from kernel memory.
-    struct qstr name;
-
-    if (bpf_core_read(&name, sizeof(name), &file->f_path.dentry->d_name) < 0) {
-        bpf_ringbuf_discard(event, 0);
-        return 0;
+/* Copy a basename from kernel memory into the owned ring-buffer record. */
+static __always_inline void capture_name(struct file_event *event,
+                                         struct dentry *dentry, bool destination)
+{
+    char *buffer = destination ? event->new_file_name : event->file_name;
+    const unsigned char *name = BPF_CORE_READ(dentry, d_name.name);
+    int bytes_read = bpf_probe_read_kernel_str(buffer, sizeof(event->file_name), name);
+    /* A full buffer can mean truncation; mark it conservatively. */
+    if (bytes_read < 0 || bytes_read == sizeof(event->file_name)) {
+        if (bytes_read < 0)
+            buffer[0] = '\0';
+        event->capture_errors |= destination ? FILE_NEW_NAME_ERROR : FILE_NAME_ERROR;
     }
+}
 
-    // Copy the filename from the kernel pointer into our event buffer.
-    // This gives userspace a standalone filename instead of a kernel pointer.
-    if (bpf_probe_read_kernel_str( event->file_name, sizeof(event->file_name), name.name) < 0) {
-        bpf_ringbuf_discard(event, 0);
-        return 0;
+/* Inode + filesystem device identify a file across path changes and hard links.
+ * A creation hook can have a negative dentry: no inode exists yet. */
+static __always_inline void capture_inode(struct file_event *event, struct dentry *dentry)
+{
+    struct inode *inode = BPF_CORE_READ(dentry, d_inode);
+    if (inode) {
+        event->inode = BPF_CORE_READ(inode, i_ino);
+        event->dev = BPF_CORE_READ(inode, i_sb, s_dev);
+        event->mode = BPF_CORE_READ(inode, i_mode);
     }
+}
 
-    // Capture the file's current open/status flags.
-    // Userspace can later decode these flags into values such as
-    // O_RDONLY, O_WRONLY, O_CREAT, O_TRUNC, O_APPEND, etc.
+/* Count incomplete records, but keep them available to the collector. */
+static __always_inline void submit_event(struct file_event *event)
+{
+    if (event->capture_errors)
+        count_stat(FILE_STAT_CAPTURE_FAILURE);
+    bpf_ringbuf_submit(event, 0);
+}
+
+/* All records describe attempts/checks, not completed filesystem operations.
+ * Always preserve earlier BPF LSM decisions, including on telemetry failure. */
+
+/* Capture the full path and requested open flags before the operation completes. */
+SEC("lsm/file_open")
+int BPF_PROG(file_open, struct file *file, int ret)
+{
+    struct file_event *event = reserve_event(FILE_OPEN, ret);
+    if (!event)
+        return ret;
+
+    capture_path(event, &file->f_path, false);
+    capture_name(event, BPF_CORE_READ(file, f_path.dentry), false);
+    capture_inode(event, BPF_CORE_READ(file, f_path.dentry));
     event->flags = BPF_CORE_READ(file, f_flags);
 
-
-    // Submit the completed event to the ring buffer.
-    // After this point, userspace can receive the event.
-    bpf_ringbuf_submit(event, 0);
-
-    return 0;
+    submit_event(event);
+    return ret;
 }
 
+/* A permission mask is a check, not the number of bytes read or written. */
 SEC("lsm/file_permission")
-int BPF_PROG(file_permission, struct file *file, int mask)
+int BPF_PROG(file_permission, struct file *file, int mask, int ret)
 {
-
-    struct file_event *event;
-
-    //--------------------------------------------
-    //               FILE READ
-    //--------------------------------------------
-
-    if(mask & MAY_READ){
-
-        event = bpf_ringbuf_reserve(&eventsBuffer, sizeof(*event), 0);
-
-        if(!event)
-            return 0;
-
-        event->type = FILE_READ;
-
-        // Get the process/thread ID and the user/group ID.
-        // The returned values contain two 32-bit IDs packed into one 64-bit value.
-        __u64 pid_tgid = bpf_get_current_pid_tgid();
-        __u64 uid_gid  = bpf_get_current_uid_gid();
-
-        event->pid  = (__u32)pid_tgid;
-        event->tgid = (__u32)(pid_tgid >> 32);
-
-        event->uid  = (__u32)uid_gid;
-        event->gid  = (__u32)(uid_gid >> 32);
-
-
-        // process name
-        bpf_get_current_comm(&event->comm, sizeof(event->comm));
-
-        // timestamp
-        event->timestamp = bpf_ktime_get_ns();
-
-
-        //--------------------------------------------
-        //               FULL PATH
-        //--------------------------------------------
-
-        int path_ret = bpf_path_d_path(&file->f_path, event->path, sizeof(event->path));
-
-        if(path_ret < 0){
-            bpf_ringbuf_discard(event, 0);
-            return 0;
-        }
-
-        //--------------------------------------------
-        //               FILE NAME
-        //--------------------------------------------
-
-        struct qstr name;
-        if(bpf_core_read(&name, sizeof(name), &file->f_path.dentry->d_name) < 0){
-            bpf_ringbuf_discard(event, 0);
-            return 0;
-        }
-
-        if(bpf_probe_read_kernel_str(event->file_name, sizeof(event->file_name), name.name) < 0){
-            bpf_ringbuf_discard(event, 0);
-            return 0;
-        }
-
-        // Submit event
-        bpf_ringbuf_submit(event, 0);
+    /* Independently attempt both records when both permission bits are set. */
+    for (int i = 0; i < 2; i++) {
+        if (!(mask & (i == 0 ? MAY_READ : MAY_WRITE)))
+            continue;
+        struct file_event *event = reserve_event(i == 0 ? FILE_READ : FILE_WRITE, ret);
+        if (!event)
+            continue;
+        capture_path(event, &file->f_path, false);
+        capture_name(event, BPF_CORE_READ(file, f_path.dentry), false);
+        capture_inode(event, BPF_CORE_READ(file, f_path.dentry));
+        submit_event(event);
     }
-
-
-    //--------------------------------------------
-    //               FILE WRITE
-    //--------------------------------------------
-
-    if(mask & MAY_WRITE){
-
-        event = bpf_ringbuf_reserve(&eventsBuffer, sizeof(*event), 0);
-
-        if(!event)
-            return 0;
-
-        event->type = FILE_WRITE;
-
-        // Get the process/thread ID and the user/group ID.
-        // The returned values contain two 32-bit IDs packed into one 64-bit value.
-        __u64 pid_tgid = bpf_get_current_pid_tgid();
-        __u64 uid_gid  = bpf_get_current_uid_gid();
-
-        event->pid  = (__u32)pid_tgid;
-        event->tgid = (__u32)(pid_tgid >> 32);
-
-        event->uid  = (__u32)uid_gid;
-        event->gid  = (__u32)(uid_gid >> 32);
-
-
-        // process name
-        bpf_get_current_comm(&event->comm, sizeof(event->comm));
-
-        // timestamp
-        event->timestamp = bpf_ktime_get_ns();
-
-
-        //--------------------------------------------
-        //               FULL PATH
-        //--------------------------------------------
-
-        int path_ret = bpf_path_d_path(&file->f_path, event->path, sizeof(event->path));
-
-        if(path_ret < 0){
-            bpf_ringbuf_discard(event, 0);
-            return 0;
-        }
-
-        //--------------------------------------------
-        //               FILE NAME
-        //--------------------------------------------
-
-        struct qstr name;
-        if(bpf_core_read(&name, sizeof(name), &file->f_path.dentry->d_name) < 0){
-            bpf_ringbuf_discard(event, 0);
-            return 0;
-        }
-
-        if(bpf_probe_read_kernel_str(event->file_name, sizeof(event->file_name), name.name) < 0){
-            bpf_ringbuf_discard(event, 0);
-            return 0;
-        }
-
-        // Submit event
-        bpf_ringbuf_submit(event, 0);
-    }
-
-    return 0;
+    return ret;
 }
 
-// path_mknod will detect the file/directory/fifo/block_device/
+/* Capture creation of regular files, FIFOs, and device nodes. RDEV is distinct from DEV. */
 SEC("lsm/path_mknod")
-int BPF_PROG(path_mknod, const struct path *dir, struct dentry *dentry, umode_t mode, unsigned int dev) 
+int BPF_PROG(path_mknod, const struct path *dir, struct dentry *dentry,
+             umode_t mode, unsigned int dev, int ret)
 {
+    struct file_event *event = reserve_event(FILE_CREATE, ret);
+    if (!event)
+        return ret;
 
-    struct file_event *event;
-    
-    // 
-    event = bpf_ringbuf_reserve(&eventsBuffer, sizeof(*event), 0);
-
-    if(!event)
-        return 0;
-
-    event->type = FILE_CREATE;
-
-    // Get the process/thread ID and the user/group ID.
-    // The returned values contain two 32-bit IDs packed into one 64-bit value.
-    __u64 pid_tgid = bpf_get_current_pid_tgid();
-    __u64 uid_gid  = bpf_get_current_uid_gid();
-
-    event->pid  = (__u32)pid_tgid;
-    event->tgid = (__u32)(pid_tgid >> 32);
-
-    event->uid  = (__u32)uid_gid;
-    event->gid  = (__u32)(uid_gid >> 32);
-
-
-    // process name 
-    bpf_get_current_comm(&event->comm, sizeof(event->comm));
-
-    // timestamp
-    event->timestamp = bpf_ktime_get_ns();
-
-
-    //--------------------------------------------
-    //               FULL PATH
-    //--------------------------------------------
-
-    int path_ret = bpf_path_d_path(dir, event->path, sizeof(event->path));
-
-    if(path_ret < 0){
-        bpf_ringbuf_discard(event, 0);
-        return 0;
-    }
-
-    //--------------------------------------------
-    //               FILE NAME 
-    //--------------------------------------------
-
-    struct qstr name;
-    if(bpf_core_read(&name, sizeof(name), &dentry->d_name) < 0){
-        bpf_ringbuf_discard(event, 0);
-        return 0;
-    }
-
-    if(bpf_probe_read_kernel_str(event->file_name, sizeof(event->file_name), name.name) < 0){
-        bpf_ringbuf_discard(event, 0);
-        return 0;
-    }
-
-
-    //--------------------------------------------
-    //            FILE TYPE / MODE   
-    //--------------------------------------------
-
+    capture_path(event, dir, false);
+    capture_name(event, dentry, false);
+    capture_inode(event, dentry);
     event->mode = mode;
-    
-    event->dev = dev;
-
-    bpf_ringbuf_submit(event, 0);
-    
-    return 0;
-
+    event->rdev = dev;
+    event->dev = BPF_CORE_READ(dir, dentry, d_inode, i_sb, s_dev);
+    submit_event(event);
+    return ret;
 }
 
+/* Keep the parent path, basename, and inode before unlink can remove the name. */
 SEC("lsm/path_unlink")
-int BPF_PROG(path_unlink, const struct path *dir, struct dentry *dentry)
+int BPF_PROG(path_unlink, const struct path *dir, struct dentry *dentry, int ret)
 {
-   struct file_event *event;
-    
-    // 
-    event = bpf_ringbuf_reserve(&eventsBuffer, sizeof(*event), 0);
+    struct file_event *event = reserve_event(FILE_DELETE, ret);
+    if (!event)
+        return ret;
 
-    if(!event)
-        return 0;
+    capture_path(event, dir, false);
+    capture_name(event, dentry, false);
+    capture_inode(event, dentry);
 
-    event->type = FILE_DELETE;
-
-    // Get the process/thread ID and the user/group ID.
-    // The returned values contain two 32-bit IDs packed into one 64-bit value.
-    __u64 pid_tgid = bpf_get_current_pid_tgid();
-    __u64 uid_gid  = bpf_get_current_uid_gid();
-
-    event->pid  = (__u32)pid_tgid;
-    event->tgid = (__u32)(pid_tgid >> 32);
-
-    event->uid  = (__u32)uid_gid;
-    event->gid  = (__u32)(uid_gid >> 32);
-
-
-    // process name 
-    bpf_get_current_comm(&event->comm, sizeof(event->comm));
-
-    // timestamp
-    event->timestamp = bpf_ktime_get_ns();
-
-
-    //--------------------------------------------
-    //               PARENT PATH
-    //--------------------------------------------
-
-    int path_ret = bpf_path_d_path(dir, event->path, sizeof(event->path));
-
-    if(path_ret < 0){
-        bpf_ringbuf_discard(event, 0);
-        return 0;
-    }
-
-    //--------------------------------------------
-    //               FILE NAME 
-    //--------------------------------------------
-
-    struct qstr name;
-    if(bpf_core_read(&name, sizeof(name), &dentry->d_name) < 0){
-        bpf_ringbuf_discard(event, 0);
-        return 0;
-    }
-
-    if(bpf_probe_read_kernel_str(event->file_name, sizeof(event->file_name), name.name) < 0){
-        bpf_ringbuf_discard(event, 0);
-        return 0;
-    }
-
-    // Submit event
-    bpf_ringbuf_submit(event, 0);
-    
-    return 0;
- 
+    submit_event(event);
+    return ret;
 }
 
-SEC("lsm/path_rename")
-int BPF_PROG(path_rename, const struct path *old_dir, struct dentry *old_dentry, const struct path *new_dir, struct dentry *new_dentry)
-{
-
-    struct file_event *event;
-    
-    // 
-    event = bpf_ringbuf_reserve(&eventsBuffer, sizeof(*event), 0);
-
-    if(!event)
-        return 0;
-
-    event->type = FILE_RENAME;
-
-    // Get the process/thread ID and the user/group ID.
-    // The returned values contain two 32-bit IDs packed into one 64-bit value.
-    __u64 pid_tgid = bpf_get_current_pid_tgid();
-    __u64 uid_gid  = bpf_get_current_uid_gid();
-
-    event->pid  = (__u32)pid_tgid;
-    event->tgid = (__u32)(pid_tgid >> 32);
-
-    event->uid  = (__u32)uid_gid;
-    event->gid  = (__u32)(uid_gid >> 32);
-
-
-    // process name 
-    bpf_get_current_comm(&event->comm, sizeof(event->comm));
-
-    // timestamp
-    event->timestamp = bpf_ktime_get_ns();
-
-
-    //--------------------------------------------
-    //               OLD PARENT PATH
-    //--------------------------------------------
-
-    int path_ret = bpf_path_d_path(old_dir, event->path, sizeof(event->path));
-
-    if(path_ret < 0){
-        bpf_ringbuf_discard(event, 0);
-        return 0;
-    }
-
-    //--------------------------------------------
-    //               OLD FILE NAME 
-    //--------------------------------------------
-
-    struct qstr name;
-    if(bpf_core_read(&name, sizeof(name), &old_dentry->d_name) < 0){
-        bpf_ringbuf_discard(event, 0);
-        return 0;
-    }
-
-    if(bpf_probe_read_kernel_str(event->file_name, sizeof(event->file_name), name.name) < 0){
-        bpf_ringbuf_discard(event, 0);
-        return 0;
-    }
-
-    //--------------------------------------------
-    //               NEW PARENT PATH
-    //--------------------------------------------
-
-    int new_path_ret = bpf_path_d_path(new_dir, event->new_path, sizeof(event->new_path));
-
-    if(new_path_ret < 0){
-        bpf_ringbuf_discard(event, 0);
-        return 0;
-    }
-
-    //--------------------------------------------
-    //               NEW FILE NAME 
-    //--------------------------------------------
-
-    if(bpf_core_read(&name, sizeof(name), &new_dentry->d_name) < 0){
-        bpf_ringbuf_discard(event, 0);
-        return 0;
-    }
-
-    if(bpf_probe_read_kernel_str(event->new_file_name, sizeof(event->new_file_name), name.name) < 0){
-        bpf_ringbuf_discard(event, 0);
-        return 0;
-    }
-
-    // Submit event
-    bpf_ringbuf_submit(event, 0);
-    
-    return 0;
-}
-
+/* Capture the requested directory mode; the new inode may not exist yet. */
 SEC("lsm/path_mkdir")
-int BPF_PROG(path_mkdir, const struct path *dir, struct dentry *dentry, umode_t mode) 
+int BPF_PROG(path_mkdir, const struct path *dir, struct dentry *dentry,
+             umode_t mode, int ret)
 {
+    struct file_event *event = reserve_event(DIR_CREATE, ret);
+    if (!event)
+        return ret;
 
-    struct file_event *event;
-    
-    // 
-    event = bpf_ringbuf_reserve(&eventsBuffer, sizeof(*event), 0);
-
-    if(!event)
-        return 0;
-
-    event->type = DIR_CREATE;
-
-    // Get the process/thread ID and the user/group ID.
-    // The returned values contain two 32-bit IDs packed into one 64-bit value.
-    __u64 pid_tgid = bpf_get_current_pid_tgid();
-    __u64 uid_gid  = bpf_get_current_uid_gid();
-
-    event->pid  = (__u32)pid_tgid;
-    event->tgid = (__u32)(pid_tgid >> 32);
-
-    event->uid  = (__u32)uid_gid;
-    event->gid  = (__u32)(uid_gid >> 32);
-
-
-    // process name 
-    bpf_get_current_comm(&event->comm, sizeof(event->comm));
-
-    // timestamp
-    event->timestamp = bpf_ktime_get_ns();
-
-
-    //--------------------------------------------
-    //               PARENT DIRECTORY PATH 
-    //--------------------------------------------
-
-    int path_ret = bpf_path_d_path(dir, event->path, sizeof(event->path));
-
-    if(path_ret < 0){
-        bpf_ringbuf_discard(event, 0);
-        return 0;
-    }
-
-    //--------------------------------------------
-    //               DIRECTORY NAME 
-    //--------------------------------------------
-
-    struct qstr name;
-    if(bpf_core_read(&name, sizeof(name), &dentry->d_name) < 0){
-        bpf_ringbuf_discard(event, 0);
-        return 0;
-    }
-
-    if(bpf_probe_read_kernel_str(event->file_name, sizeof(event->file_name), name.name) < 0){
-        bpf_ringbuf_discard(event, 0);
-        return 0;
-    }
-
+    capture_path(event, dir, false);
+    capture_name(event, dentry, false);
+    capture_inode(event, dentry);
     event->mode = mode;
-
-    // Submit event
-    bpf_ringbuf_submit(event, 0);
-    
-    return 0;
+    event->dev = BPF_CORE_READ(dir, dentry, d_inode, i_sb, s_dev);
+    submit_event(event);
+    return ret;
 }
+
+/* Capture directory identity before removal. */
 SEC("lsm/path_rmdir")
-int BPF_PROG(path_rmdir, const struct path *dir, struct dentry *dentry)
+int BPF_PROG(path_rmdir, const struct path *dir, struct dentry *dentry, int ret)
 {
+    struct file_event *event = reserve_event(DIR_DELETE, ret);
+    if (!event)
+        return ret;
 
-    struct file_event *event;
-    
-    // 
-    event = bpf_ringbuf_reserve(&eventsBuffer, sizeof(*event), 0);
+    capture_path(event, dir, false);
+    capture_name(event, dentry, false);
+    capture_inode(event, dentry);
 
-    if(!event)
-        return 0;
-
-    event->type = DIR_DELETE;
-
-    // Get the process/thread ID and the user/group ID.
-    // The returned values contain two 32-bit IDs packed into one 64-bit value.
-    __u64 pid_tgid = bpf_get_current_pid_tgid();
-    __u64 uid_gid  = bpf_get_current_uid_gid();
-
-    event->pid  = (__u32)pid_tgid;
-    event->tgid = (__u32)(pid_tgid >> 32);
-
-    event->uid  = (__u32)uid_gid;
-    event->gid  = (__u32)(uid_gid >> 32);
-
-
-    // process name 
-    bpf_get_current_comm(&event->comm, sizeof(event->comm));
-
-    // timestamp
-    event->timestamp = bpf_ktime_get_ns();
-
-
-    //--------------------------------------------
-    //               PARENT DIRECTORY PATH 
-    //--------------------------------------------
-
-    int path_ret = bpf_path_d_path(dir, event->path, sizeof(event->path));
-
-    if(path_ret < 0){
-        bpf_ringbuf_discard(event, 0);
-        return 0;
-    }
-
-    //--------------------------------------------
-    //               DIRECTORY NAME 
-    //--------------------------------------------
-
-    struct qstr name;
-    if(bpf_core_read(&name, sizeof(name), &dentry->d_name) < 0){
-        bpf_ringbuf_discard(event, 0);
-        return 0;
-    }
-
-    if(bpf_probe_read_kernel_str(event->file_name, sizeof(event->file_name), name.name) < 0){
-        bpf_ringbuf_discard(event, 0);
-        return 0;
-    }
-
-    // Submit event
-    bpf_ringbuf_submit(event, 0);
-    
-    return 0;
+    submit_event(event);
+    return ret;
 }
 
+/* Keep the literal target, including relative targets; do not resolve it here. */
 SEC("lsm/path_symlink")
-int BPF_PROG(path_symlink, const struct path *dir, struct dentry *dentry, const char *old_name)
+int BPF_PROG(path_symlink, const struct path *dir, struct dentry *dentry,
+             const char *old_name, int ret)
 {
+    struct file_event *event = reserve_event(FILE_SYMLINK, ret);
+    if (!event)
+        return ret;
 
-    struct file_event *event;
-
-    //
-    event = bpf_ringbuf_reserve(&eventsBuffer, sizeof(*event), 0);
-
-    if(!event)
-        return 0;
-
-    event->type = FILE_SYMLINK;
-
-    // Get the process/thread ID and the user/group ID.
-    // The returned values contain two 32-bit IDs packed into one 64-bit value.
-    __u64 pid_tgid = bpf_get_current_pid_tgid();
-    __u64 uid_gid  = bpf_get_current_uid_gid();
-
-    event->pid  = (__u32)pid_tgid;
-    event->tgid = (__u32)(pid_tgid >> 32);
-
-    event->uid  = (__u32)uid_gid;
-    event->gid  = (__u32)(uid_gid >> 32);
-
-
-    // process name
-    bpf_get_current_comm(&event->comm, sizeof(event->comm));
-
-    // timestamp
-    event->timestamp = bpf_ktime_get_ns();
-
-
-    //--------------------------------------------
-    //               PARENT DIRECTORY PATH
-    //--------------------------------------------
-
-    int path_ret = bpf_path_d_path(dir, event->path, sizeof(event->path));
-
-    if(path_ret < 0){
-        bpf_ringbuf_discard(event, 0);
-        return 0;
+    capture_path(event, dir, false);
+    capture_name(event, dentry, false);
+    capture_inode(event, dentry);
+    int bytes_read = bpf_probe_read_kernel_str(event->new_path, sizeof(event->new_path), old_name);
+    if (bytes_read < 0 || bytes_read == sizeof(event->new_path)) {
+        if (bytes_read < 0)
+            event->new_path[0] = '\0';
+        event->capture_errors |= FILE_NEW_PATH_ERROR;
     }
-
-    //--------------------------------------------
-    //               SYMLINK NAME
-    //--------------------------------------------
-
-    struct qstr name;
-    if(bpf_core_read(&name, sizeof(name), &dentry->d_name) < 0){
-        bpf_ringbuf_discard(event, 0);
-        return 0;
-    }
-
-    if(bpf_probe_read_kernel_str(event->file_name, sizeof(event->file_name), name.name) < 0){
-        bpf_ringbuf_discard(event, 0);
-        return 0;
-    }
-
-    //--------------------------------------------
-    //               SYMLINK TARGET
-    //--------------------------------------------
-
-    if(bpf_probe_read_kernel_str(event->new_path, sizeof(event->new_path), old_name) < 0){
-        bpf_ringbuf_discard(event, 0);
-        return 0;
-    }
-
-    // Submit event
-    bpf_ringbuf_submit(event, 0);
-
-    return 0;
+    submit_event(event);
+    return ret;
 }
 
+/* Keep both parent/name pairs and flags, including RENAME_EXCHANGE. */
+SEC("lsm/path_rename")
+int BPF_PROG(path_rename, const struct path *old_dir, struct dentry *old_dentry,
+             const struct path *new_dir, struct dentry *new_dentry,
+             unsigned int flags, int ret)
+{
+    struct file_event *event = reserve_event(FILE_RENAME, ret);
+    if (!event)
+        return ret;
+
+    capture_path(event, old_dir, false);
+    capture_path(event, new_dir, true);
+    capture_name(event, old_dentry, false);
+    capture_name(event, new_dentry, true);
+    capture_inode(event, old_dentry);
+    event->rename_flags = flags;
+    submit_event(event);
+    return ret;
+}
+
+/* The new link has a destination path; the source is identified by inode and device. */
 SEC("lsm/path_link")
-int BPF_PROG(path_link, struct dentry *old_dentry, const struct path *new_dir, struct dentry *new_dentry)
+int BPF_PROG(path_link, struct dentry *old_dentry, const struct path *new_dir,
+             struct dentry *new_dentry, int ret)
 {
-
-    struct file_event *event;
-    
-    // 
-    event = bpf_ringbuf_reserve(&eventsBuffer, sizeof(*event), 0);
-
-    if(!event)
-        return 0;
-
-    event->type = FILE_LINK;
-
-    // Get the process/thread ID and the user/group ID.
-    // The returned values contain two 32-bit IDs packed into one 64-bit value.
-    __u64 pid_tgid = bpf_get_current_pid_tgid();
-    __u64 uid_gid  = bpf_get_current_uid_gid();
-
-    event->pid  = (__u32)pid_tgid;
-    event->tgid = (__u32)(pid_tgid >> 32);
-
-    event->uid  = (__u32)uid_gid;
-    event->gid  = (__u32)(uid_gid >> 32);
-
-
-    // process name 
-    bpf_get_current_comm(&event->comm, sizeof(event->comm));
-
-    // timestamp
-    event->timestamp = bpf_ktime_get_ns();
-
-
-    //--------------------------------------------
-    //               OLD FILE NAME 
-    //--------------------------------------------
-
-    struct qstr old_name;
-    if(bpf_core_read(&old_name, sizeof(old_name), &old_dentry->d_name) < 0){
-        bpf_ringbuf_discard(event, 0);
-        return 0;
-    }
-
-    if(bpf_probe_read_kernel_str(event->file_name, sizeof(event->file_name), old_name.name) < 0){
-        bpf_ringbuf_discard(event, 0);
-        return 0;
-    }
-
-    //--------------------------------------------
-    //               NEW PARENT PATH 
-    //--------------------------------------------
-
-    int path_ret = bpf_path_d_path(new_dir, event->path, sizeof(event->path));
-
-    if(path_ret < 0){
-        bpf_ringbuf_discard(event, 0);
-        return 0;
-    }
-
-    //--------------------------------------------
-    //               NEW LINK NAME 
-    //--------------------------------------------
-
-    struct qstr new_name;
-    if(bpf_core_read(&new_name, sizeof(new_name), &new_dentry->d_name) < 0){
-        bpf_ringbuf_discard(event, 0);
-        return 0;
-    }
-
-    if(bpf_probe_read_kernel_str(event->new_file_name, sizeof(event->new_file_name), new_name.name) < 0){
-        bpf_ringbuf_discard(event, 0);
-        return 0;
-    }
-
-    // Submit event
-    bpf_ringbuf_submit(event, 0);
-    
-    return 0;
+    struct file_event *event = reserve_event(FILE_LINK, ret);
+    if (!event)
+        return ret;
+    /* The hook supplies no source mount/path: inode+dev identify the source. */
+    event->capture_errors |= FILE_PATH_ERROR;
+    capture_name(event, old_dentry, false);
+    capture_inode(event, old_dentry);
+    capture_path(event, new_dir, true);
+    capture_name(event, new_dentry, true);
+    submit_event(event);
+    return ret;
 }
 
+/* Record the requested new mode rather than only the current inode mode. */
 SEC("lsm/path_chmod")
-int BPF_PROG(path_chmod, const struct path *path, umode_t mode)
+int BPF_PROG(path_chmod, const struct path *path, umode_t mode, int ret)
 {
+    struct file_event *event = reserve_event(FILE_CHMOD, ret);
+    if (!event)
+        return ret;
 
-    struct file_event *event;
-    
-    // 
-    event = bpf_ringbuf_reserve(&eventsBuffer, sizeof(*event), 0);
-
-    if(!event)
-        return 0;
-
-    event->type = FILE_CHMOD;
-
-    // Get the process/thread ID and the user/group ID.
-    // The returned values contain two 32-bit IDs packed into one 64-bit value.
-    __u64 pid_tgid = bpf_get_current_pid_tgid();
-    __u64 uid_gid  = bpf_get_current_uid_gid();
-
-    event->pid  = (__u32)pid_tgid;
-    event->tgid = (__u32)(pid_tgid >> 32);
-
-    event->uid  = (__u32)uid_gid;
-    event->gid  = (__u32)(uid_gid >> 32);
-
-
-    // process name 
-    bpf_get_current_comm(&event->comm, sizeof(event->comm));
-
-    // timestamp
-    event->timestamp = bpf_ktime_get_ns();
-
-
-    //--------------------------------------------
-    //               FULL PATH 
-    //--------------------------------------------
-
-    int path_ret = bpf_path_d_path(path, event->path, sizeof(event->path));
-
-    if(path_ret < 0){
-        bpf_ringbuf_discard(event, 0);
-        return 0;
-    }
-
-    //--------------------------------------------
-    //               NEW MODE 
-    //--------------------------------------------
-
+    capture_path(event, path, false);
+    capture_inode(event, BPF_CORE_READ(path, dentry));
     event->mode = mode;
-
-    // Submit event
-    bpf_ringbuf_submit(event, 0);
-    
-    return 0;
+    submit_event(event);
+    return ret;
 }
 
+/* BPF_PROG2 handles the kuid_t/kgid_t struct arguments correctly. */
 SEC("lsm/path_chown")
-int BPF_PROG(path_chown, const struct path *path, __u32 uid, __u32 gid)
+int BPF_PROG2(path_chown, const struct path *, path, kuid_t, uid, kgid_t, gid, int, ret)
 {
+    struct file_event *event = reserve_event(FILE_CHOWN, ret);
+    if (!event)
+        return ret;
 
-    struct file_event *event;
+    capture_path(event, path, false);
+    capture_inode(event, BPF_CORE_READ(path, dentry));
+    event->new_uid = uid.val;
+    event->new_gid = gid.val;
+    submit_event(event);
+    return ret;
+}
 
-    //
-    event = bpf_ringbuf_reserve(&eventsBuffer, sizeof(*event), 0);
+/* Observe truncate checks, including truncation without an ordinary write. */
+SEC("lsm/path_truncate")
+int BPF_PROG(path_truncate, const struct path *path, int ret)
+{
+    struct file_event *event = reserve_event(FILE_TRUNCATE, ret);
+    if (!event)
+        return ret;
 
-    if(!event)
-        return 0;
+    capture_path(event, path, false);
+    capture_inode(event, BPF_CORE_READ(path, dentry));
 
-    event->type = FILE_CHOWN;
-
-    // Get the process/thread ID and the user/group ID.
-    // The returned values contain two 32-bit IDs packed into one 64-bit value.
-    __u64 pid_tgid = bpf_get_current_pid_tgid();
-    __u64 uid_gid  = bpf_get_current_uid_gid();
-
-    event->pid  = (__u32)pid_tgid;
-    event->tgid = (__u32)(pid_tgid >> 32);
-
-    event->uid  = (__u32)uid_gid;
-    event->gid  = (__u32)(uid_gid >> 32);
-
-
-    // process name
-    bpf_get_current_comm(&event->comm, sizeof(event->comm));
-
-    // timestamp
-    event->timestamp = bpf_ktime_get_ns();
-
-
-    //--------------------------------------------
-    //               FULL PATH
-    //--------------------------------------------
-
-    int path_ret = bpf_path_d_path(path, event->path, sizeof(event->path));
-
-    if(path_ret < 0){
-        bpf_ringbuf_discard(event, 0);
-        return 0;
-    }
-
-    //--------------------------------------------
-    //               NEW OWNER
-    //--------------------------------------------
-
-    event->mode = uid;
-
-    //--------------------------------------------
-    //               NEW GROUP
-    //--------------------------------------------
-
-    event->flags = gid;
-
-    // Submit event
-    bpf_ringbuf_submit(event, 0);
-
-    return 0;
+    submit_event(event);
+    return ret;
 }
 
 char LICENSE[] SEC("license") = "GPL";

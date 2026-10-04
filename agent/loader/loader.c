@@ -1,203 +1,556 @@
 #include "../include/events.h"
-
+#include "output.h"
+#include "detection.h"
+#include "file_events.h"
+#include "network_events.h"
+#include "normalize.h"
+#include "enrichment.h"
+#include "alerts.h"
 #include <bpf/libbpf.h>
-
+#include <bpf/bpf.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <inttypes.h>
+#include <signal.h>
 #include <stdio.h>
-#include <stdarg.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
 #include <unistd.h>
+#include <sys/wait.h>
+#include <sys/mman.h>
+#include <sys/personality.h>
 
+/* One collector thread owns this bounded state; rules never send signals or
+ * change kernel policy. Alerts stay beside the original telemetry on stdout. */
+static struct detector detection;
+static struct enrichment_cache enrichment;
+static struct network_event_context network_context = {
+    .detector = &detection,
+    .enrichment = &enrichment,
+};
 
-static int libbpf_print_fn(enum libbpf_print_level level,
-                           const char *format,
-                           va_list args)
+/* Signal handlers only set a flag; cleanup runs in the normal execution path. */
+static volatile sig_atomic_t stopping;
+
+static void stop(int sig)
 {
-    return vfprintf(stderr, format, args);
+    (void)sig;
+    stopping = 1;
 }
 
+/* Preserve argument boundaries, including empty arguments and embedded spaces.
+ * A truncated final argument has a separate label so rules cannot treat it as
+ * a complete value. Every search stays inside the advertised valid byte range. */
+static void print_arguments(const struct process_event *event)
+{
+    size_t offset = 0;
+    uint32_t index = 0;
+
+    while (offset < event->args_size && index < event->argc) {
+        const char *argument = event->args + offset;
+        size_t remaining = event->args_size - offset;
+        const char *end = memchr(argument, '\0', remaining);
+        char label[32];
+
+        if (!end) {
+            print_text_field("ARGV_PARTIAL", argument, remaining);
+            break;
+        }
+        snprintf(label, sizeof(label), "ARGV%u", index);
+        print_text_field(label, argument, (size_t)(end - argument));
+        offset += (size_t)(end - argument) + 1;
+        index++;
+    }
+}
+
+/* Requested permissions can differ from final VMA flags (personality, platform
+ * rules, and later changes). Report the request and result without inventing an
+ * old permission state or claiming that the mapped bytes have executed. */
+static int memory_event_handler(struct detector *detector, const struct process_memory_event *event)
+{
+    struct normalized_event normalized;
+    if (normalize_memory_event(event, &normalized)) {
+        fprintf(stderr, "Invalid memory event type: %u\n", event->type);
+        return -EINVAL;
+    }
+    const char *name;
+    switch (event->type) {
+    case PROCESS_MMAP:
+        name = "MMAP";
+        break;
+    case PROCESS_MPROTECT:
+        name = "MPROTECT";
+        break;
+    case PROCESS_PKEY_MPROTECT:
+        name = "PKEY_MPROTECT";
+        break;
+    case PROCESS_MUNMAP:
+        name = "MUNMAP";
+        break;
+    default:
+        fprintf(stderr, "Invalid memory event type: %u\n", event->type);
+        return -EINVAL;
+    }
+
+    unsigned int requested_exec = !!(event->requested_prot & PROT_EXEC);
+    unsigned int requested_wx = (event->requested_prot & (PROT_WRITE | PROT_EXEC)) ==
+                                (PROT_WRITE | PROT_EXEC);
+    printf("%s MONOTONIC_NS=[%" PRIu64 "] PID=[%u] TGID=[%u] UID=[%u] GID=[%u] "
+           "CAPTURE_ERRORS=[%u] PHASE=[completed] SYSCALL_STARTED_NS=[%" PRIu64 "] "
+           "SYSCALL_RET=[%" PRId64 "] RESULT=[%s] "
+           "ADDRESS_ARG=[0x%" PRIx64 "] LENGTH_ARG=[%" PRIu64 "] "
+           "PROT_ARG=[0x%" PRIx64 "] REQUESTED_EXEC=[%u] REQUESTED_WX=[%u] "
+           "PERSONALITY=[0x%x] READ_IMPLIES_EXEC=[%u]",
+           name, event->timestamp, event->pid, event->tgid, event->uid, event->gid,
+           event->capture_errors, event->syscall_started_ns, event->syscall_ret,
+           event->syscall_ret < 0 ? "error" : "success",
+           event->address, event->length, event->requested_prot, requested_exec, requested_wx,
+           event->personality, !!(event->personality & READ_IMPLIES_EXEC));
+    print_text_field("COMM", event->comm, sizeof(event->comm));
+
+    if (event->syscall_ret < 0)
+        printf(" ERRNO=[%" PRIu64 "]", (uint64_t)(-(event->syscall_ret + 1)) + 1);
+    if (event->type == PROCESS_MMAP) {
+        printf(" MMAP_FLAGS=[0x%" PRIx64 "] FD_ARG=[%" PRId32 "] "
+               "FD_IGNORED=[%u] OFFSET_ARG=[%" PRIu64 "]",
+               event->mmap_flags, event->mmap_fd, !!(event->mmap_flags & MAP_ANONYMOUS),
+               event->mmap_offset);
+        if (event->syscall_ret >= 0)
+            printf(" MAPPED_ADDR=[0x%" PRIx64 "]", (uint64_t)event->syscall_ret);
+    } else if (event->type == PROCESS_PKEY_MPROTECT) {
+        printf(" PKEY_ARG=[%" PRId32 "]", event->pkey);
+    }
+
+    /* Indicators refer only to successful explicit permission requests. */
+    if (event->syscall_ret >= 0 && requested_wx)
+        printf(" INDICATOR=[requested-writable-executable-memory]");
+    else if (event->syscall_ret >= 0 && requested_exec)
+        printf(" INDICATOR=[requested-executable-memory]");
+    printf(" PROCESS_START_NS=[%" PRIu64 "] SOURCE=[%s] OUTCOME=[%s]",
+           normalized.process_start_ns, event_source_name(normalized.source),
+           event_outcome_name(normalized.outcome));
+    print_enrichment(&enrichment, &normalized);
+    putchar('\n');
+    if (detector)
+        emit_alerts(detect_memory(detector, event), event->timestamp, event->pid,
+                    event->tgid, event->process_start_ns, event->comm, name);
+    return ferror(stdout) ? -EIO : 0;
+}
 
 static int process_event_handler(void *ctx, void *data, size_t len)
 {
-    struct process_event *event = data;
+    struct detector *detector = ctx;
+    if (stopping)
+        return -EINTR;
+    /* The two exact record sizes distinguish compact memory from lifecycle data.
+     * Both definitions are shared with BPF; reject every other layout. */
+    _Static_assert(sizeof(struct process_memory_event) != sizeof(struct process_event),
+                   "process record sizes must be distinct");
+    if (len == sizeof(struct process_memory_event))
+        return memory_event_handler(detector, data);
+    if (len != sizeof(struct process_event)) {
+        fprintf(stderr, "Invalid process record size: %zu\n", len);
+        return -EINVAL;
+    }
+    /* Validate the shared layout before accessing any record fields. */
+    const struct process_event *event = data;
+    if (event->args_size > sizeof(event->args)) {
+        fprintf(stderr, "Invalid argument capture size: %u\n", event->args_size);
+        return -EINVAL;
+    }
+    struct normalized_event normalized;
+    if (normalize_process_event(event, &normalized)) {
+        fprintf(stderr, "Invalid process event type: %u\n", event->type);
+        return -EINVAL;
+    }
+    enrichment_observe_process(&enrichment, event);
+    const char *names[] = {"FORK", "EXEC", "EXIT", "EXEC_BLOCKED", "PTRACE", "PROCESS_VM_WRITEV"};
+    const char *name = event->type < sizeof(names) / sizeof(names[0]) ? names[event->type] : "UNKNOWN";
+    printf("%s MONOTONIC_NS=[%" PRIu64 "] "
+           "PID=[%u] TGID=[%u] PPID=[%u] PARENT_START_NS=[%" PRIu64 "] "
+           "UID=[%u] GID=[%u] EUID=[%u] EGID=[%u] "
+           "CREATOR_PID=[%u] CREATOR_TGID=[%u] OLD_PID=[%u] CAPTURE_ERRORS=[%u]",
+           name, event->timestamp, event->pid, event->tgid, event->ppid,
+           event->parent_start_ns,
+           event->uid, event->gid, event->euid, event->egid,
+           event->creator_pid, event->creator_tgid, event->old_pid, event->capture_errors);
 
-    switch (event->type) {
+    print_text_field("COMM", event->comm, sizeof(event->comm));
+    print_text_field("PARENT_COMM", event->parent_comm, sizeof(event->parent_comm));
+    print_text_field("FILE", event->filename, sizeof(event->filename));
 
-    case PROCESS_EXEC:
-        printf("EXEC "
-               "PID=[%u] "
-               "TGID=[%u] "
-               "UID=[%u] "
-               "GID=[%u] "
-               "COMM=[%s] "
-               "FILE=[%s]\n",
-               event->pid,
-               event->tgid,
-               event->uid,
-               event->gid,
-               event->comm,
-               event->filename);
-        break;
+    if (event->type == PROCESS_EXEC || event->type == PROCESS_EXEC_BLOCKED) {
+        printf(" EXE_INODE=[%" PRIu64 "] EXE_DEV=[%" PRIu64 "] "
+               "EXE_FS_MAGIC=[0x%" PRIx64 "] EXE_NLINK=[%u] EXEC_FLAGS=[0x%x]",
+               event->executable_inode, event->executable_dev,
+               event->executable_fs_magic, event->executable_nlink, event->exec_flags);
+        print_text_field("EXE_NAME", event->executable_name, sizeof(event->executable_name));
+        if (event->type == PROCESS_EXEC) {
+            printf(" ARGC=[%u] ARGS_SIZE=[%u] ARGS_TRUNCATED=[%u]",
+                   event->argc, event->args_size,
+                   !!(event->exec_flags & PROCESS_EXEC_ARGS_TRUNCATED));
+            print_arguments(event);
+        } else {
+            printf(" POLICY=[anonymous-memory-exec] POLICY_RET=[%d]", event->policy_ret);
+        }
 
-    case PROCESS_FORK:
-        printf("FORK "
-               "PID=[%u] "
-               "PPID=[%u] "
-               "COMM=[%s]\n",
-               event->pid,
-               event->ppid,
-               event->comm);
-        break;
-
-    case PROCESS_EXIT:
-        printf("EXIT "
-               "PID=[%u] "
-               "COMM=[%s] "
-               "EXIT_CODE=[%u]\n",
-               event->pid,
-               event->comm,
-               event->exit_code);
-        break;
-
-    default:
-        printf("UNKNOWN PROCESS EVENT TYPE=[%d]\n",
-               event->type);
-        break;
+        /* Properties are useful for correlation; they are not malware verdicts. */
+        if (!(event->capture_errors & PROCESS_EXECUTABLE_ERROR) &&
+            (event->exec_flags & (PROCESS_EXEC_MEMORY_FS | PROCESS_EXEC_UNLINKED)) ==
+            (PROCESS_EXEC_MEMORY_FS | PROCESS_EXEC_UNLINKED))
+            printf(" INDICATOR=[anonymous-memory-exec]");
+        else if (!(event->capture_errors & PROCESS_EXECUTABLE_ERROR) &&
+                 (event->exec_flags & PROCESS_EXEC_UNLINKED))
+            printf(" INDICATOR=[unlinked-exec]");
     }
 
-    return 0;
-}
-
-
-int main(void)
-{
-    struct bpf_object *obj;
-    struct bpf_program *prog;
-    struct bpf_link *link;
-    struct bpf_map *map;
-    struct ring_buffer *rb;
-
-    struct bpf_program *fork_prog;
-    struct bpf_link *fork_link;
-    libbpf_set_print(libbpf_print_fn);
-
-
-    /*
-     * Open process BPF object.
-     */
-    obj = bpf_object__open_file("../bpf/process.bpf.o", NULL);
-
-    if (!obj) {
-        fprintf(stderr, "Failed to open process BPF object\n");
-        return 1;
-    }
-
-
-    /*
-     * Load BPF object into the kernel.
-     */
-    if (bpf_object__load(obj)) {
-        fprintf(stderr, "Failed to load process BPF object\n");
-        bpf_object__close(obj);
-        return 1;
-    }
-
-
-    /*
-     * Find execve tracepoint program.
-     */
-    prog = bpf_object__find_program_by_name(obj, "trace_execve");
-
-    if (!prog) {
-        fprintf(stderr, "Failed to find trace_execve\n");
-        bpf_object__close(obj);
-        return 1;
-    }
-
-
-    /*
-     * Attach tracepoint.
-     */
-    link = bpf_program__attach(prog);
-
-    if (!link) {
-        fprintf(stderr, "Failed to attach trace_execve\n");
-        bpf_object__close(obj);
-        return 1;
-    }
-
-    fork_prog = bpf_object__find_program_by_name(obj, "trace_process_fork");
-
-    if (!fork_prog) {
-        fprintf(stderr, "Failed to find trace_process_fork\n");
-        bpf_link__destroy(link);
-        bpf_object__close(obj);
-        return 1;
-    }
-
-    fork_link = bpf_program__attach(fork_prog);
-
-    if (!fork_link) {
-        fprintf(stderr, "Failed to attach trace_process_fork\n");
-        bpf_link__destroy(link);
-        bpf_object__close(obj);
-        return 1;
-    }
-
-
-    /*
-     * Find process ring buffer.
-     */
-    map = bpf_object__find_map_by_name(obj, "processEventsBuffer");
-
-    if (!map) {
-        fprintf(stderr, "Failed to find processEventsBuffer\n");
-        bpf_link__destroy(link);
-        bpf_object__close(obj);
-        return 1;
-    }
-
-
-    /*
-     * Create userspace ring-buffer reader.
-     */
-    rb = ring_buffer__new(
-        bpf_map__fd(map),
-        process_event_handler,
-        NULL,
-        NULL
-    );
-
-    if (!rb) {
-        fprintf(stderr, "Failed to create process ring buffer\n");
-        bpf_link__destroy(link);
-        bpf_object__close(obj);
-        return 1;
-    }
-
-
-    printf("GateGuardian process monitor started...\n");
-
-
-    /*
-     * Continuously consume process events.
-     */
-    while (1) {
-        int err = ring_buffer__poll(rb, 100);
-
-        if (err < 0) {
-            fprintf(stderr,
-                    "Ring buffer polling failed: %d\n",
-                    err);
-            break;
+    if (event->type == PROCESS_PTRACE || event->type == PROCESS_VM_WRITE) {
+        printf(" PHASE=[completed] SYSCALL_STARTED_NS=[%" PRIu64 "] "
+               "TARGET_PID_ARG=[%" PRId32 "] TARGET_PID_VALID=[%u] "
+               "SYSCALL_RET=[%" PRId64 "] RESULT=[%s]",
+               event->syscall_started_ns, event->target_pid_arg, event->target_pid_valid,
+               event->syscall_ret, event->syscall_ret < 0 ? "error" : "success");
+        if (event->syscall_ret < 0)
+            printf(" ERRNO=[%" PRIu64 "]", (uint64_t)(-(event->syscall_ret + 1)) + 1);
+        if (event->type == PROCESS_PTRACE) {
+            printf(" PTRACE_REQUEST=[%" PRIu64 "]", event->ptrace_request);
+        } else {
+            printf(" LOCAL_IOV_COUNT=[%" PRIu64 "] REMOTE_IOV_COUNT=[%" PRIu64 "] "
+                   "SYSCALL_FLAGS=[0x%" PRIx64 "]",
+                   event->local_iov_count, event->remote_iov_count, event->syscall_flags);
+            if (event->syscall_ret >= 0)
+                printf(" BYTES_WRITTEN=[%" PRId64 "]", event->syscall_ret);
         }
     }
 
+    /* Kernel exit_code uses wait-status encoding, not a plain exit number. */
+    if (event->type == PROCESS_EXIT) {
+        printf(" RAW_EXIT_STATUS=[%u]", event->exit_code);
+        if (WIFEXITED(event->exit_code))
+            printf(" EXIT_CODE=[%d]", WEXITSTATUS(event->exit_code));
+        else if (WIFSIGNALED(event->exit_code))
+            printf(" EXIT_SIGNAL=[%d]", WTERMSIG(event->exit_code));
+    }
+    printf(" PROCESS_START_NS=[%" PRIu64 "] SOURCE=[%s] OUTCOME=[%s]",
+           normalized.process_start_ns, event_source_name(normalized.source),
+           event_outcome_name(normalized.outcome));
+    putchar('\n');
+    if (detector)
+        emit_alerts(detect_process(detector, event), event->timestamp, event->pid,
+                    event->tgid, event->process_start_ns, event->comm, name);
+    return ferror(stdout) ? -EIO : 0;
+}
 
-    /*
-     * Cleanup.
-     */
-    ring_buffer__free(rb);
-    bpf_link__destroy(link);
-    bpf_object__close(obj);
-
+/* Per-CPU maps return one value per possible CPU, including offline CPUs. */
+static int report_stats(int fd, uint64_t *values, int cpus)
+{
+    uint64_t totals[PROCESS_STAT_COUNT] = {0};
+    for (uint32_t key = 0; key < PROCESS_STAT_COUNT; key++) {
+        if (bpf_map_lookup_elem(fd, &key, values)) {
+            perror("Read process statistics");
+            return -1;
+        }
+        for (int i = 0; i < cpus; i++)
+            totals[key] += values[i];
+    }
+    fprintf(stderr, "Process telemetry totals: buffer_full=%" PRIu64
+            " capture_failures=%" PRIu64 " policy_blocked=%" PRIu64
+            " policy_read_failures=%" PRIu64 " syscall_tracking_failures=%" PRIu64
+            " syscall_unmatched_exits=%" PRIu64 "\n",
+            totals[PROCESS_STAT_BUFFER_FULL], totals[PROCESS_STAT_CAPTURE_FAILURE],
+            totals[PROCESS_STAT_POLICY_BLOCKED], totals[PROCESS_STAT_POLICY_READ_FAILURE],
+            totals[PROCESS_STAT_SYSCALL_TRACKING_FAILURE], totals[PROCESS_STAT_SYSCALL_UNMATCHED_EXIT]);
+    fprintf(stderr, "Detection totals: emitted=%" PRIu64 " suppressed=%" PRIu64
+            " state_evictions=%" PRIu64 " mapping_evictions=%" PRIu64 " skipped=%" PRIu64 "\n",
+            detection.emitted, detection.suppressed, detection.state_evictions,
+            detection.mapping_evictions, detection.skipped);
     return 0;
+}
+
+static int report_file_stats(int fd, uint64_t *values, int cpus)
+{
+    uint64_t totals[FILE_STAT_COUNT] = {0};
+    for (uint32_t key = 0; key < FILE_STAT_COUNT; key++) {
+        if (bpf_map_lookup_elem(fd, &key, values)) {
+            perror("Read file statistics");
+            return -1;
+        }
+        for (int i = 0; i < cpus; i++)
+            totals[key] += values[i];
+    }
+    fprintf(stderr, "File telemetry totals: buffer_full=%" PRIu64 " capture_failures=%" PRIu64 "\n",
+            totals[FILE_STAT_BUFFER_FULL], totals[FILE_STAT_CAPTURE_FAILURE]);
+    return 0;
+}
+
+static int report_network_stats(int fd, uint64_t *values, int cpus)
+{
+    uint64_t totals[NETWORK_STAT_COUNT] = {0};
+    for (uint32_t key = 0; key < NETWORK_STAT_COUNT; key++) {
+        if (bpf_map_lookup_elem(fd, &key, values)) {
+            perror("Read network statistics");
+            return -1;
+        }
+        for (int i = 0; i < cpus; i++)
+            totals[key] += values[i];
+    }
+    fprintf(stderr, "Network telemetry totals: buffer_full=%" PRIu64
+            " capture_failures=%" PRIu64 " tracking_failures=%" PRIu64
+            " unmatched_exits=%" PRIu64 " unsupported_family=%" PRIu64 "\n",
+            totals[NETWORK_STAT_BUFFER_FULL], totals[NETWORK_STAT_CAPTURE_FAILURE],
+            totals[NETWORK_STAT_TRACKING_FAILURE], totals[NETWORK_STAT_UNMATCHED_EXIT],
+            totals[NETWORK_STAT_UNSUPPORTED_FAMILY]);
+    return 0;
+}
+
+static void report_enrichment_stats(void)
+{
+    fprintf(stderr, "Enrichment totals: hits=%" PRIu64 " misses=%" PRIu64
+            " updates=%" PRIu64 " evictions=%" PRIu64 " stale=%" PRIu64
+            " truncations=%" PRIu64 " proc_attempts=%" PRIu64
+            " proc_loaded=%" PRIu64 " proc_rejected=%" PRIu64 "\n",
+            enrichment.hits, enrichment.misses, enrichment.updates,
+            enrichment.evictions, enrichment.stale_events, enrichment.truncations,
+            enrichment.proc_attempts, enrichment.proc_loaded,
+            enrichment.proc_rejected);
+}
+
+/* Each sensor owns its object and attachments. Both rings share one poll loop. */
+struct sensor {
+    struct bpf_object *object;
+    struct bpf_link *links[32];
+    size_t attached;
+    int stats_fd;
+};
+
+enum sensor_kind {
+    SENSOR_FILE,
+    SENSOR_PROCESS,
+    SENSOR_NETWORK,
+};
+
+static void close_sensor(struct sensor *sensor)
+{
+    while (sensor->attached)
+        bpf_link__destroy(sensor->links[--sensor->attached]);
+    bpf_object__close(sensor->object);
+}
+
+static int open_sensor(struct sensor *sensor, const char *path, enum sensor_kind kind,
+                       uint32_t block_memory_exec, struct ring_buffer **rings)
+{
+    sensor->object = bpf_object__open_file(path, NULL);
+    if (!sensor->object) {
+        fprintf(stderr, "Cannot open %s\n", path);
+        return -1;
+    }
+    if (kind == SENSOR_PROCESS) {
+        struct bpf_program *policy = bpf_object__find_program_by_name(sensor->object, "enforce_exec_policy");
+        if (!policy || bpf_program__set_autoload(policy, block_memory_exec != 0)) {
+            fprintf(stderr, "Cannot configure execution policy program\n");
+            return -1;
+        }
+    }
+    if (bpf_object__load(sensor->object)) {
+        fprintf(stderr, "Cannot load %s\n", path);
+        return -1;
+    }
+    uint32_t key = 0;
+    if (kind == SENSOR_FILE || block_memory_exec) {
+        const char *map = kind == SENSOR_FILE ? "ignoredTgid" : "execPolicy";
+        uint32_t value = kind == SENSOR_FILE ? (uint32_t)getpid() : block_memory_exec;
+        int fd = bpf_object__find_map_fd_by_name(sensor->object, map);
+        if (fd < 0 || bpf_map_update_elem(fd, &key, &value, BPF_ANY)) {
+            fprintf(stderr, "Cannot configure %s\n", map);
+            return -1;
+        }
+    }
+    const char *event_maps[] = {"eventsBuffer", "processEventsBuffer", "networkEventsBuffer"};
+    const char *stat_maps[] = {"fileStats", "processStats", "networkStats"};
+    ring_buffer_sample_fn callbacks[] = {
+        file_event_handler, process_event_handler, network_event_handler,
+    };
+    int events_fd = bpf_object__find_map_fd_by_name(sensor->object, event_maps[kind]);
+    sensor->stats_fd = bpf_object__find_map_fd_by_name(sensor->object, stat_maps[kind]);
+    if (events_fd < 0 || sensor->stats_fd < 0) {
+        fprintf(stderr, "Missing maps in %s\n", path);
+        return -1;
+    }
+    ring_buffer_sample_fn callback = callbacks[kind];
+    void *context = kind == SENSOR_PROCESS ? (void *)&detection :
+                    kind == SENSOR_NETWORK ? (void *)&network_context : (void *)&enrichment;
+    if (!*rings) {
+        *rings = ring_buffer__new(events_fd, callback, context, NULL);
+        if (!*rings)
+            return -1;
+    } else if (ring_buffer__add(*rings, events_fd, callback, context)) {
+        return -1;
+    }
+    struct bpf_program *program;
+    bpf_object__for_each_program(program, sensor->object) {
+        if (!bpf_program__autoload(program))
+            continue;
+        if (sensor->attached == sizeof(sensor->links) / sizeof(sensor->links[0])) {
+            fprintf(stderr, "Too many programs in %s\n", path);
+            return -1;
+        }
+        struct bpf_link *link = bpf_program__attach(program);
+        if (!link) {
+            fprintf(stderr, "Cannot attach %s\n", bpf_program__name(program));
+            return -1;
+        }
+        sensor->links[sensor->attached++] = link;
+    }
+    return 0;
+}
+
+static const char *default_object(enum sensor_kind kind)
+{
+    static const char *root_paths[] = {
+        "agent/bpf/file.bpf.o", "agent/bpf/process.bpf.o", "agent/bpf/network.bpf.o",
+    };
+    static const char *loader_paths[] = {
+        "../bpf/file.bpf.o", "../bpf/process.bpf.o", "../bpf/network.bpf.o",
+    };
+    const char *path = root_paths[kind];
+    if (access(path, F_OK) != 0 && errno == ENOENT)
+        return loader_paths[kind];
+    return path;
+}
+
+static void usage(const char *program)
+{
+    fprintf(stderr, "Usage: %s [--file-only | --process-only | --network-only] "
+            "[--block-memory-exec] [--file-object PATH] [--process-object PATH] "
+            "[--network-object PATH]\n", program);
+}
+
+int main(int argc, char **argv)
+{
+    bool files = true, processes = true, network = true;
+    bool selected_mode = false;
+    uint32_t block_memory_exec = 0;
+    const char *file_path = NULL, *process_path = NULL, *network_path = NULL;
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--help")) {
+            usage(argv[0]);
+            return 0;
+        } else if (!strcmp(argv[i], "--block-memory-exec")) {
+            block_memory_exec = 1;
+        } else if (!strcmp(argv[i], "--file-only") || !strcmp(argv[i], "--process-only") ||
+                   !strcmp(argv[i], "--network-only")) {
+            if (selected_mode)
+                goto invalid_arguments;
+            files = !strcmp(argv[i], "--file-only");
+            processes = !strcmp(argv[i], "--process-only");
+            network = !strcmp(argv[i], "--network-only");
+            selected_mode = true;
+        } else if (!strcmp(argv[i], "--file-object") || !strcmp(argv[i], "--process-object") ||
+                   !strcmp(argv[i], "--network-object")) {
+            bool file = !strcmp(argv[i], "--file-object");
+            bool process = !strcmp(argv[i], "--process-object");
+            if (++i == argc || argv[i][0] == '-')
+                goto invalid_arguments;
+            const char **path = file ? &file_path : process ? &process_path : &network_path;
+            if (*path)
+                goto invalid_arguments;
+            *path = argv[i];
+        } else {
+            goto invalid_arguments;
+        }
+    }
+    if ((!processes && (block_memory_exec || process_path)) || (!files && file_path) ||
+        (!network && network_path))
+        goto invalid_arguments;
+
+    int result = 1;
+    struct sensor file_sensor = {0}, process_sensor = {0}, network_sensor = {0};
+    struct ring_buffer *rings = NULL;
+    int cpus = libbpf_num_possible_cpus();
+    uint64_t *values = cpus > 0 ? calloc((size_t)cpus, sizeof(*values)) : NULL;
+    if (!values) {
+        fprintf(stderr, "Cannot allocate per-CPU statistics buffer\n");
+        goto cleanup;
+    }
+    struct sigaction action = {.sa_handler = stop};
+    sigemptyset(&action.sa_mask);
+    if (sigaction(SIGINT, &action, NULL) || sigaction(SIGTERM, &action, NULL)) {
+        perror("Install signal handlers");
+        goto cleanup;
+    }
+    if (enrichment_enable_proc(&enrichment)) {
+        fprintf(stderr, "Cannot enable process identity bootstrap\n");
+        goto cleanup;
+    }
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    /* Configure maps and readers before attachment; any failure rolls back both sensors. */
+    if (processes && open_sensor(&process_sensor,
+                                 process_path ? process_path : default_object(SENSOR_PROCESS),
+                                 SENSOR_PROCESS, block_memory_exec, &rings))
+        goto cleanup;
+    if (network && open_sensor(&network_sensor,
+                               network_path ? network_path : default_object(SENSOR_NETWORK),
+                               SENSOR_NETWORK, 0, &rings))
+        goto cleanup;
+    if (files && open_sensor(&file_sensor,
+                             file_path ? file_path : default_object(SENSOR_FILE),
+                             SENSOR_FILE, 0, &rings))
+        goto cleanup;
+    if (processes)
+        fprintf(stderr, "GateGuardian process monitor: policy=%s\n",
+                block_memory_exec ? "block-anonymous-memory-exec" : "monitor-only");
+    if (files)
+        fprintf(stderr, "GateGuardian file monitor: attempts/checks, not completed operations\n");
+    if (network)
+        fprintf(stderr, "GateGuardian network monitor: completed IPv4/IPv6 connect, bind, accept\n");
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now)) {
+        perror("Read monotonic clock");
+        goto cleanup;
+    }
+    time_t last_report = now.tv_sec;
+    result = 0;
+    while (!stopping) {
+        int error = ring_buffer__poll(rings, 100);
+        if (error == -EINTR)
+            continue;
+        if (error < 0) {
+            fprintf(stderr, "Ring buffer poll failed: %d\n", error);
+            result = 1;
+            break;
+        }
+        if (clock_gettime(CLOCK_MONOTONIC, &now)) {
+            perror("Read monotonic clock");
+            result = 1;
+            break;
+        }
+        if (now.tv_sec - last_report >= 5) {
+            if ((files && report_file_stats(file_sensor.stats_fd, values, cpus)) ||
+                (processes && report_stats(process_sensor.stats_fd, values, cpus)) ||
+                (network && report_network_stats(network_sensor.stats_fd, values, cpus))) {
+                result = 1;
+                break;
+            }
+            report_enrichment_stats();
+            last_report = now.tv_sec;
+        }
+    }
+    if (files && report_file_stats(file_sensor.stats_fd, values, cpus))
+        result = 1;
+    if (processes && report_stats(process_sensor.stats_fd, values, cpus))
+        result = 1;
+    if (network && report_network_stats(network_sensor.stats_fd, values, cpus))
+        result = 1;
+    report_enrichment_stats();
+cleanup:
+    ring_buffer__free(rings);
+    close_sensor(&file_sensor);
+    close_sensor(&process_sensor);
+    close_sensor(&network_sensor);
+    free(values);
+    return result;
+invalid_arguments:
+    usage(argv[0]);
+    return 1;
 }

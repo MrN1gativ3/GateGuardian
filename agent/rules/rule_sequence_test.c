@@ -4,6 +4,7 @@
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/mman.h>
 
 struct match_count {
     size_t value;
@@ -17,6 +18,8 @@ static void count_match(const struct gg_rule_match *match, void *opaque)
     assert(memcmp(match->identifier, "file_exec_connect",
                   match->identifier_size) == 0);
     assert(match->sequence_step_count == 3);
+    assert(match->condition_count == 5);
+    assert(match->conditions[0].line > 0);
     memcpy(count->timestamps, match->sequence_timestamps,
            sizeof(count->timestamps));
     count->value++;
@@ -58,6 +61,53 @@ static struct gg_rule_image *compile_same_sensor_sequence(void)
     struct gg_syntax_pack *syntax = NULL;
     struct gg_rule_image *image = NULL;
     assert(gg_rules_parse("same.ggr", (const uint8_t *)source,
+                          strlen(source), &syntax, &diagnostics) == 0);
+    assert(gg_rules_compile(syntax, &image, &diagnostics) == 0);
+    gg_syntax_pack_free(syntax);
+    return image;
+}
+
+static struct gg_rule_image *compile_many_sequences(void)
+{
+    char source[16384] = "version 1;";
+    size_t used = strlen(source), index;
+    struct gg_diagnostics diagnostics = {0};
+    struct gg_syntax_pack *syntax = NULL;
+    struct gg_rule_image *image = NULL;
+
+    for (index = 0; index < 17; index++) {
+        int written = snprintf(source + used, sizeof(source) - used,
+            " rule capacity_%zu { author \"GateGuardian\";"
+            " created \"2026-10-05\"; modified \"2026-10-05\";"
+            " severity low; confidence high; sequence within 30s {"
+            " changed: file where operation == \"write\";"
+            " executed: process where operation == \"exec\""
+            " and executable == $changed.file; } }", index);
+        assert(written > 0 && (size_t)written < sizeof(source) - used);
+        used += (size_t)written;
+    }
+    assert(gg_rules_parse("capacity.ggr", (const uint8_t *)source, used,
+                          &syntax, &diagnostics) == 0);
+    assert(gg_rules_compile(syntax, &image, &diagnostics) == 0);
+    gg_syntax_pack_free(syntax);
+    return image;
+}
+
+static struct gg_rule_image *compile_memory_write_sequence(void)
+{
+    static const char source[] =
+        "version 1; rule executable_memory_then_write {"
+        " author \"GateGuardian\"; created \"2026-10-05\";"
+        " modified \"2026-10-05\"; severity high; confidence high;"
+        " sequence within 10s {"
+        " executable: process where operation == \"mprotect\""
+        "  and memory.execute == true;"
+        " write: process where operation == \"process_vm_write\""
+        "  and actor == $executable.actor; } }";
+    struct gg_diagnostics diagnostics = {0};
+    struct gg_syntax_pack *syntax = NULL;
+    struct gg_rule_image *image = NULL;
+    assert(gg_rules_parse("memory-write.ggr", (const uint8_t *)source,
                           strlen(source), &syntax, &diagnostics) == 0);
     assert(gg_rules_compile(syntax, &image, &diagnostics) == 0);
     gg_syntax_pack_free(syntax);
@@ -253,6 +303,61 @@ static void test_identity_reuse_and_missing_object(void)
     gg_rule_image_free(image);
 }
 
+static void test_global_capacity(void)
+{
+    struct gg_rule_image *image = compile_many_sequences();
+    struct gg_engine engine;
+    struct gg_event_scratch scratch;
+    struct gg_event_view view;
+    struct match_count count = {0};
+    struct file_event file = {
+        .type = FILE_WRITE, .process_start_ns = 1, .tgid = 10, .dev = 7,
+    };
+    size_t index;
+
+    strcpy(file.path, "/tmp/payload");
+    strcpy(file.file_name, "payload");
+    assert(gg_engine_init(&engine, image) == 0);
+    for (index = 0; index < 121; index++) {
+        file.timestamp = 10000000000ULL + index;
+        file.inode = index + 1;
+        assert(gg_event_from_file(&file, &view, &scratch) == 0);
+        assert(gg_engine_observe(&engine, &view, count_any_match, &count) == 0);
+    }
+    assert(engine.totals.sequence_evicted > 0);
+    gg_engine_destroy(&engine);
+    gg_rule_image_free(image);
+}
+
+static void test_memory_then_process_write(void)
+{
+    struct gg_rule_image *image = compile_memory_write_sequence();
+    struct gg_engine engine;
+    struct gg_event_scratch scratch;
+    struct gg_event_view view;
+    struct match_count count = {0};
+    struct process_memory_event memory = {
+        .timestamp = 10000000000ULL, .process_start_ns = 2, .tgid = 20,
+        .type = PROCESS_MPROTECT, .requested_prot = PROT_READ | PROT_EXEC,
+        .address = 0x1000, .length = 4096, .syscall_ret = 0,
+    };
+    struct process_event write = {
+        .timestamp = 15000000000ULL, .process_start_ns = 2, .tgid = 20,
+        .type = PROCESS_VM_WRITE, .syscall_ret = 16,
+    };
+
+    strcpy(memory.comm, "worker");
+    strcpy(write.comm, "worker");
+    assert(gg_engine_init(&engine, image) == 0);
+    assert(gg_event_from_process(&write, &view, &scratch) == 0);
+    assert(gg_engine_observe(&engine, &view, count_any_match, &count) == 0);
+    assert(gg_event_from_memory(&memory, &view, &scratch) == 0);
+    assert(gg_engine_observe(&engine, &view, count_any_match, &count) == 1);
+    assert(count.value == 1);
+    gg_engine_destroy(&engine);
+    gg_rule_image_free(image);
+}
+
 int main(void)
 {
     test_reverse_delivery();
@@ -260,6 +365,8 @@ int main(void)
     test_per_rule_capacity();
     test_same_sensor_requires_distinct_events();
     test_identity_reuse_and_missing_object();
+    test_global_capacity();
+    test_memory_then_process_write();
     puts("PASS: bounded cross/same-sensor sequences, expiry, identity, and eviction");
     return 0;
 }

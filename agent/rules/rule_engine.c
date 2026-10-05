@@ -28,6 +28,8 @@ struct gg_sequence_candidate {
     uint64_t timestamp;
     uint64_t observation_id;
     struct gg_object_key objects[5];
+    uint8_t evidence_count;
+    uint32_t evidence[GG_MATCH_MAX_CONDITIONS];
 };
 
 struct evaluation {
@@ -494,7 +496,8 @@ static bool candidate_object(const struct gg_sequence_candidate *candidate,
 static void fill_candidate(struct gg_sequence_candidate *candidate,
                            uint32_t rule_index, uint8_t step_index,
                            uint64_t observation_id,
-                           const struct gg_event_view *event)
+                           const struct gg_event_view *event,
+                           const struct gg_rule_match *local_match)
 {
     size_t index;
     memset(candidate, 0, sizeof(*candidate));
@@ -513,6 +516,9 @@ static void fill_candidate(struct gg_sequence_candidate *candidate,
         candidate->object_mask |= (uint8_t)(1u << index);
         candidate->objects[index] = value->object;
     }
+    candidate->evidence_count = (uint8_t)local_match->condition_count;
+    memcpy(candidate->evidence, local_match->condition_indexes,
+           local_match->condition_count * sizeof(candidate->evidence[0]));
 }
 
 static bool same_candidate(const struct gg_sequence_candidate *left,
@@ -531,6 +537,17 @@ static bool same_observation(const struct gg_sequence_candidate *left,
                              const struct gg_sequence_candidate *right)
 {
     return left->observation_id == right->observation_id;
+}
+
+static void add_candidate_evidence(struct gg_sequence_candidate *candidate,
+                                   uint32_t node_index)
+{
+    size_t index;
+    for (index = 0; index < candidate->evidence_count; index++)
+        if (candidate->evidence[index] == node_index)
+            return;
+    if (candidate->evidence_count < GG_MATCH_MAX_CONDITIONS)
+        candidate->evidence[candidate->evidence_count++] = node_index;
 }
 
 static void expire_sequence_candidates(struct gg_engine *engine,
@@ -595,7 +612,7 @@ static struct gg_sequence_candidate *store_sequence_candidate(
 
 static bool sequence_joins_match(
     const struct gg_compiled_expression *nodes, uint32_t node_index,
-    const struct gg_sequence_candidate *current,
+    struct gg_sequence_candidate *current,
     struct gg_sequence_candidate *const selected[GG_MAX_RULE_STEPS])
 {
     const struct gg_compiled_expression *node = &nodes[node_index];
@@ -625,12 +642,15 @@ static bool sequence_joins_match(
         reference->reference_step >= GG_MAX_RULE_STEPS)
         return false;
     prior = selected[reference->reference_step];
-    return prior &&
-           candidate_object(current, (enum gg_field_id)field->field_id,
-                            &current_object) &&
-           candidate_object(prior, (enum gg_field_id)reference->field_id,
-                            &prior_object) &&
-           object_equal(current_object, prior_object);
+    if (!prior ||
+        !candidate_object(current, (enum gg_field_id)field->field_id,
+                          &current_object) ||
+        !candidate_object(prior, (enum gg_field_id)reference->field_id,
+                          &prior_object) ||
+        !object_equal(current_object, prior_object))
+        return false;
+    add_candidate_evidence(current, node_index);
+    return true;
 }
 
 struct sequence_search {
@@ -671,7 +691,7 @@ static void emit_sequence(struct sequence_search *search)
 {
     struct gg_rule_match match = {0};
     uint64_t latest = search->selected[search->rule->step_count - 1]->timestamp;
-    size_t index;
+    size_t index, evidence;
 
     if (cooldown_suppresses_hash(search->engine, search->rule_index,
                                  sequence_hash(search), latest)) {
@@ -686,8 +706,18 @@ static void emit_sequence(struct sequence_search *search)
     match.confidence = (enum gg_confidence)search->rule->confidence;
     match.event = search->event;
     match.sequence_step_count = search->rule->step_count;
-    for (index = 0; index < search->rule->step_count; index++)
+    for (index = 0; index < search->rule->step_count; index++) {
+        const struct gg_sequence_candidate *candidate = search->selected[index];
         match.sequence_timestamps[index] = search->selected[index]->timestamp;
+        for (evidence = 0; evidence < candidate->evidence_count &&
+                           match.condition_count < GG_MATCH_MAX_CONDITIONS;
+             evidence++) {
+            uint32_t node_index = candidate->evidence[evidence];
+            size_t output = match.condition_count++;
+            match.condition_indexes[output] = node_index;
+            match.conditions[output] = search->nodes[node_index].location;
+        }
+    }
     search->callback(&match, search->context);
     search->engine->totals.emitted++;
     search->emitted = 1;
@@ -780,7 +810,7 @@ static int observe_sequence(struct gg_engine *engine,
         if (!result.available || !result.boolean)
             continue;
         fill_candidate(&value, rule_index, (uint8_t)step_index,
-                       observation_id, event);
+                       observation_id, event, &local_match);
         stored = store_sequence_candidate(engine, &value);
         if (!stored) {
             engine->totals.evaluation_errors++;

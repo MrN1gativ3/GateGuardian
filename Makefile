@@ -9,6 +9,15 @@ LIBS := -lbpf -lelf -lz
 BPF_DIR    := agent/bpf
 LOADER_DIR := agent/loader
 INC_DIR    := agent/include
+RULES_DIR  := agent/rules
+
+ifeq ($(SANITIZE),1)
+TEST_CFLAGS := -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer
+TEST_LDFLAGS := -fsanitize=address,undefined
+else
+TEST_CFLAGS := -O2 -g -Wall -Wextra -Werror
+TEST_LDFLAGS :=
+endif
 
 # Shared header every target depends on (prevents stale object builds).
 EVENTS_HDR := $(INC_DIR)/events.h
@@ -41,5 +50,12 @@ $(LOADER_DIR)/loader: $(LOADER_DIR)/loader.c $(EVENTS_HDR) $(LOADER_DIR)/output.
 clean:
 	rm -f $(BPF_DIR)/*.o
 	rm -f $(LOADERS)
+	rm -f $(RULES_DIR)/rule_parse_test
 
-.PHONY: all clean
+rule-parse-test: $(RULES_DIR)/rule_parse_test
+	./$(RULES_DIR)/rule_parse_test
+
+$(RULES_DIR)/rule_parse_test: $(RULES_DIR)/rule_parse_test.c $(RULES_DIR)/rule_parse.c $(RULES_DIR)/rules.h $(RULES_DIR)/rules_internal.h
+	$(CC) $(TEST_CFLAGS) -I$(RULES_DIR) -o $@ $(RULES_DIR)/rule_parse_test.c $(RULES_DIR)/rule_parse.c $(TEST_LDFLAGS)
+
+.PHONY: all clean rule-parse-test

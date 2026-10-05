@@ -54,6 +54,7 @@ clean:
 	rm -f $(RULES_DIR)/rule_compile_test
 	rm -f $(RULES_DIR)/rule_engine_test
 	rm -f $(RULES_DIR)/rule_sequence_test
+	rm -f $(RULES_DIR)/rule_pack_test
 
 rule-parse-test: $(RULES_DIR)/rule_parse_test
 	./$(RULES_DIR)/rule_parse_test
@@ -72,6 +73,17 @@ rule-sequence-test: $(RULES_DIR)/rule_sequence_test
 	./$(RULES_DIR)/rule_sequence_test
 
 rule-tests: rule-sequence-test
+
+rule-pack-test: $(RULES_DIR)/rule_pack_test
+	./$(RULES_DIR)/rule_pack_test
+
+rule-tests: rule-pack-test
+
+$(RULES_DIR)/rule_pack_test: $(RULES_DIR)/rule_pack_test.c
+	$(CC) $(TEST_CFLAGS) -I$(RULES_DIR) -o $@ \
+		$(RULES_DIR)/rule_pack_test.c $(RULES_DIR)/rule_pack.c \
+		$(RULES_DIR)/rule_parse.c $(RULES_DIR)/rule_schema.c \
+		$(RULES_DIR)/rule_compile.c $(TEST_LDFLAGS) -lcrypto
 
 $(RULES_DIR)/rule_sequence_test: $(RULES_DIR)/rule_sequence_test.c $(RULES_DIR)/rule_event.c $(RULES_DIR)/rule_engine.c
 	$(CC) $(TEST_CFLAGS) -I$(RULES_DIR) -I$(INC_DIR) -I$(LOADER_DIR) \
@@ -92,4 +104,4 @@ $(RULES_DIR)/rule_compile_test: $(RULES_DIR)/rule_compile_test.c $(RULES_DIR)/ru
 	$(CC) $(TEST_CFLAGS) -I$(RULES_DIR) -o $@ $(RULES_DIR)/rule_compile_test.c $(RULES_DIR)/rule_parse.c $(RULES_DIR)/rule_schema.c $(RULES_DIR)/rule_compile.c $(TEST_LDFLAGS)
 
 .PHONY: all clean rule-parse-test rule-compile-test rule-engine-test \
-	rule-sequence-test rule-tests
+	rule-sequence-test rule-pack-test rule-tests

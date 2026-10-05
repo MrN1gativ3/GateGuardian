@@ -11,6 +11,7 @@
 #define GG_MAX_STRING_BYTES 4096u
 #define GG_MAX_LIST_ITEMS 64u
 #define GG_MAX_TAGS 32u
+#define GG_RULE_IMAGE_MAGIC 0x47524731u
 enum gg_source_kind {
     GG_SOURCE_FILE,
     GG_SOURCE_PROCESS,

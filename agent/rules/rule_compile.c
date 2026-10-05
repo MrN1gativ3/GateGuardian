@@ -6,7 +6,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define GG_RULE_IMAGE_MAGIC 0x47524731u
 #define GG_MAX_PATTERN_BYTES 256u
 #define GG_MAX_WILDCARDS 16u
 #define GG_MAX_SEQUENCE_WINDOW_NS (600ULL * 1000000000ULL)

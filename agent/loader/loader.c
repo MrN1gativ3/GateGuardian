@@ -1,11 +1,12 @@
 #include "../include/events.h"
 #include "output.h"
-#include "detection.h"
 #include "file_events.h"
 #include "network_events.h"
 #include "normalize.h"
 #include "enrichment.h"
 #include "alerts.h"
+#include "../rules/embedded_rules.h"
+#include "../rules/rule_runtime.h"
 #include <bpf/libbpf.h>
 #include <bpf/bpf.h>
 #include <errno.h>
@@ -23,10 +24,14 @@
 
 /* One collector thread owns this bounded state; rules never send signals or
  * change kernel policy. Alerts stay beside the original telemetry on stdout. */
-static struct detector detection;
+static struct gg_rule_runtime rules = {.image_fd = -1};
 static struct enrichment_cache enrichment;
+static struct file_event_context file_context = {
+    .rules = &rules,
+    .enrichment = &enrichment,
+};
 static struct network_event_context network_context = {
-    .detector = &detection,
+    .rules = &rules,
     .enrichment = &enrichment,
 };
 
@@ -67,7 +72,8 @@ static void print_arguments(const struct process_event *event)
 /* Requested permissions can differ from final VMA flags (personality, platform
  * rules, and later changes). Report the request and result without inventing an
  * old permission state or claiming that the mapped bytes have executed. */
-static int memory_event_handler(struct detector *detector, const struct process_memory_event *event)
+static int memory_event_handler(struct gg_rule_runtime *runtime,
+                                const struct process_memory_event *event)
 {
     struct normalized_event normalized;
     if (normalize_memory_event(event, &normalized)) {
@@ -130,17 +136,23 @@ static int memory_event_handler(struct detector *detector, const struct process_
     printf(" PROCESS_START_NS=[%" PRIu64 "] SOURCE=[%s] OUTCOME=[%s]",
            normalized.process_start_ns, event_source_name(normalized.source),
            event_outcome_name(normalized.outcome));
-    print_enrichment(&enrichment, &normalized);
+    const struct process_identity *identity =
+        print_enrichment(&enrichment, &normalized);
+    struct gg_process_context process = {0};
+    enrichment_rule_context(&enrichment, identity, &process);
     putchar('\n');
-    if (detector)
-        emit_alerts(detect_memory(detector, event), event->timestamp, event->pid,
-                    event->tgid, event->process_start_ns, event->comm, name);
+    if (runtime) {
+        int rule_result = gg_rule_runtime_observe_memory(
+            runtime, event, &process, emit_rule_match, runtime);
+        if (rule_result < 0)
+            return rule_result;
+    }
     return ferror(stdout) ? -EIO : 0;
 }
 
 static int process_event_handler(void *ctx, void *data, size_t len)
 {
-    struct detector *detector = ctx;
+    struct gg_rule_runtime *runtime = ctx;
     if (stopping)
         return -EINTR;
     /* The two exact record sizes distinguish compact memory from lifecycle data.
@@ -148,7 +160,7 @@ static int process_event_handler(void *ctx, void *data, size_t len)
     _Static_assert(sizeof(struct process_memory_event) != sizeof(struct process_event),
                    "process record sizes must be distinct");
     if (len == sizeof(struct process_memory_event))
-        return memory_event_handler(detector, data);
+        return memory_event_handler(runtime, data);
     if (len != sizeof(struct process_event)) {
         fprintf(stderr, "Invalid process record size: %zu\n", len);
         return -EINVAL;
@@ -235,10 +247,17 @@ static int process_event_handler(void *ctx, void *data, size_t len)
     printf(" PROCESS_START_NS=[%" PRIu64 "] SOURCE=[%s] OUTCOME=[%s]",
            normalized.process_start_ns, event_source_name(normalized.source),
            event_outcome_name(normalized.outcome));
+    const struct process_identity *identity =
+        enrichment_lookup(&enrichment, &normalized);
+    struct gg_process_context process = {0};
+    enrichment_rule_context(&enrichment, identity, &process);
     putchar('\n');
-    if (detector)
-        emit_alerts(detect_process(detector, event), event->timestamp, event->pid,
-                    event->tgid, event->process_start_ns, event->comm, name);
+    if (runtime) {
+        int rule_result = gg_rule_runtime_observe_process(
+            runtime, event, &process, emit_rule_match, runtime);
+        if (rule_result < 0)
+            return rule_result;
+    }
     return ferror(stdout) ? -EIO : 0;
 }
 
@@ -262,9 +281,17 @@ static int report_stats(int fd, uint64_t *values, int cpus)
             totals[PROCESS_STAT_POLICY_BLOCKED], totals[PROCESS_STAT_POLICY_READ_FAILURE],
             totals[PROCESS_STAT_SYSCALL_TRACKING_FAILURE], totals[PROCESS_STAT_SYSCALL_UNMATCHED_EXIT]);
     fprintf(stderr, "Detection totals: emitted=%" PRIu64 " suppressed=%" PRIu64
-            " state_evictions=%" PRIu64 " mapping_evictions=%" PRIu64 " skipped=%" PRIu64 "\n",
-            detection.emitted, detection.suppressed, detection.state_evictions,
-            detection.mapping_evictions, detection.skipped);
+            " skipped=%" PRIu64 " unavailable=%" PRIu64
+            " evaluation_errors=%" PRIu64 " sequence_expired=%" PRIu64
+            " sequence_invalidated=%" PRIu64 " sequence_evicted=%" PRIu64
+            " search_limited=%" PRIu64 "\n",
+            rules.engine.totals.emitted, rules.engine.totals.suppressed,
+            rules.engine.totals.skipped, rules.engine.totals.unavailable,
+            rules.engine.totals.evaluation_errors,
+            rules.engine.totals.sequence_expired,
+            rules.engine.totals.sequence_invalidated,
+            rules.engine.totals.sequence_evicted,
+            rules.engine.totals.sequence_search_limited);
     return 0;
 }
 
@@ -378,8 +405,8 @@ static int open_sensor(struct sensor *sensor, const char *path, enum sensor_kind
         return -1;
     }
     ring_buffer_sample_fn callback = callbacks[kind];
-    void *context = kind == SENSOR_PROCESS ? (void *)&detection :
-                    kind == SENSOR_NETWORK ? (void *)&network_context : (void *)&enrichment;
+    void *context = kind == SENSOR_PROCESS ? (void *)&rules :
+                    kind == SENSOR_NETWORK ? (void *)&network_context : (void *)&file_context;
     if (!*rings) {
         *rings = ring_buffer__new(events_fd, callback, context, NULL);
         if (!*rings)
@@ -483,7 +510,23 @@ int main(int argc, char **argv)
         fprintf(stderr, "Cannot enable process identity bootstrap\n");
         goto cleanup;
     }
-    setvbuf(stdout, NULL, _IOLBF, 0);
+    struct gg_diagnostics rule_diagnostics = {0};
+    if (gg_rule_runtime_init(&rules, gg_embedded_rules,
+                             gg_embedded_rules_size, &rule_diagnostics)) {
+        fprintf(stderr, "Cannot activate embedded rules\n");
+        for (size_t i = 0; i < rule_diagnostics.count; i++)
+            fprintf(stderr, "rules:%u:%u: %s\n",
+                    rule_diagnostics.items[i].location.line,
+                    rule_diagnostics.items[i].location.column,
+                    rule_diagnostics.items[i].message);
+        goto cleanup;
+    }
+    fprintf(stderr, "GateGuardian rules: active=%zu source=%s\n",
+            gg_rule_image_rule_count(rules.image),
+            gg_embedded_rules_name);
+    /* Keep interactive logs immediate; batch writes to files and pipes so
+     * high event rates do not force a stdio flush for every record. */
+    setvbuf(stdout, NULL, isatty(STDOUT_FILENO) ? _IOLBF : _IOFBF, 0);
     /* Configure maps and readers before attachment; any failure rolls back both sensors. */
     if (processes && open_sensor(&process_sensor,
                                  process_path ? process_path : default_object(SENSOR_PROCESS),
@@ -549,6 +592,7 @@ cleanup:
     close_sensor(&process_sensor);
     close_sensor(&network_sensor);
     free(values);
+    gg_rule_runtime_destroy(&rules);
     return result;
 invalid_arguments:
     usage(argv[0]);

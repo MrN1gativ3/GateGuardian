@@ -3,13 +3,15 @@
 #include "file_events.h"
 #include "normalize.h"
 #include "enrichment.h"
+#include "alerts.h"
+#include "../rules/rule_runtime.h"
 #include <errno.h>
 #include <inttypes.h>
 #include <stdio.h>
 
 int file_event_handler(void *ctx, void *data, size_t len)
 {
-    struct enrichment_cache *enrichment = ctx;
+    struct file_event_context *context = ctx;
     if (len != sizeof(struct file_event)) {
         fprintf(stderr, "Invalid file record size: %zu\n", len);
         return -EINVAL;
@@ -55,7 +57,19 @@ int file_event_handler(void *ctx, void *data, size_t len)
     printf(" PROCESS_START_NS=[%" PRIu64 "] SOURCE=[%s] OUTCOME=[%s]",
            normalized.process_start_ns, event_source_name(normalized.source),
            event_outcome_name(normalized.outcome));
-    print_enrichment(enrichment, &normalized);
+    const struct process_identity *identity = print_enrichment(
+        context ? context->enrichment : NULL, &normalized);
+    struct gg_process_context process = {0};
+    enrichment_rule_context(context ? context->enrichment : NULL,
+                            identity, &process);
     putchar('\n');
+    if (context && context->rules) {
+        int result = gg_rule_runtime_observe_file(context->rules, event,
+                                                  &process,
+                                                  emit_rule_match,
+                                                  context->rules);
+        if (result < 0)
+            return result;
+    }
     return ferror(stdout) ? -EIO : 0;
 }

@@ -11,6 +11,9 @@
 #define GG_MAX_STRING_BYTES 4096u
 #define GG_MAX_LIST_ITEMS 64u
 #define GG_MAX_TAGS 32u
+#define GG_ACTION_ALERT 1u
+#define GG_ACTION_BLOCK 2u
+#define GG_INTERNAL_CORRELATION_WINDOW_NS (10ULL * 60ULL * 1000000000ULL)
 #define GG_RULE_IMAGE_MAGIC 0x47524731u
 enum gg_source_kind {
     GG_SOURCE_FILE,
@@ -48,6 +51,7 @@ enum gg_literal_kind {
 };
 enum gg_operator {
     GG_OPERATOR_NOT,
+    GG_OPERATOR_EXCLUDE_NOT,
     GG_OPERATOR_AND,
     GG_OPERATOR_OR,
     GG_OPERATOR_EQUAL,
@@ -62,6 +66,7 @@ enum gg_operator {
     GG_OPERATOR_ENDS_WITH,
     GG_OPERATOR_MATCHES,
     GG_OPERATOR_UNDER,
+    GG_OPERATOR_WITHIN,
     GG_OPERATOR_OVERLAPS,
 };
 struct gg_text {
@@ -82,33 +87,43 @@ struct gg_expression {
     struct gg_expression **items;
     size_t item_count;
 };
-struct gg_match_syntax {
-    enum gg_source_kind source;
-    struct gg_expression *condition;
+enum gg_syntax_value_kind {
+    GG_SYNTAX_STRING,
+    GG_SYNTAX_INTEGER,
+    GG_SYNTAX_BOOLEAN,
+};
+struct gg_syntax_value {
+    enum gg_syntax_value_kind kind;
+    struct gg_text text;
+    int64_t integer;
+    bool boolean;
     struct gg_source_location location;
 };
-struct gg_sequence_step_syntax {
-    struct gg_text name;
-    struct gg_match_syntax match;
+struct gg_predicate_syntax {
+    struct gg_text field;
+    struct gg_syntax_value *values;
+    size_t value_count;
+    bool require_all;
+    struct gg_source_location location;
 };
-struct gg_sequence_syntax {
-    uint64_t window_ns;
-    struct gg_sequence_step_syntax *steps;
-    size_t step_count;
+struct gg_match_syntax {
+    enum gg_source_kind source;
+    struct gg_predicate_syntax *predicates;
+    size_t predicate_count;
     struct gg_source_location location;
 };
 struct gg_rule_syntax {
-    struct gg_text identifier, title, description, author, created, modified;
-    struct gg_text *tags;
-    size_t tag_count;
+    struct gg_text identifier, metadata_id, author;
+    struct gg_text *mitre;
+    size_t mitre_count;
     enum gg_severity severity;
     enum gg_confidence confidence;
-    bool has_author, has_created, has_modified;
-    bool has_severity, has_confidence, is_sequence;
-    union {
-        struct gg_match_syntax match;
-        struct gg_sequence_syntax sequence;
-    } body;
+    struct gg_match_syntax match;
+    struct gg_match_syntax *excludes;
+    size_t exclude_count;
+    struct gg_match_syntax *next;
+    size_t next_count;
+    uint8_t actions;
     struct gg_source_location location;
 };
 struct gg_syntax_pack {
@@ -130,11 +145,14 @@ enum gg_field_id {
     GG_FIELD_FILE_SOURCE_NAME, GG_FIELD_FILE_SOURCE_FULL_PATH,
     GG_FIELD_FILE_DESTINATION_DIRECTORY, GG_FIELD_FILE_DESTINATION_NAME,
     GG_FIELD_FILE_DESTINATION_FULL_PATH, GG_FIELD_FILE_LINK_TARGET,
-    GG_FIELD_FILE_MODE, GG_FIELD_FILE_OWNER_UID, GG_FIELD_FILE_OWNER_GID,
+    GG_FIELD_FILE_MODE, GG_FIELD_FILE_EXECUTABLE, GG_FIELD_FILE_ALLOWED,
+    GG_FIELD_FILE_OWNER_UID, GG_FIELD_FILE_OWNER_GID,
     GG_FIELD_FILE_OPEN_FLAGS, GG_FIELD_FILE_RENAME_FLAGS, GG_FIELD_FILE_TYPE,
     GG_FIELD_EXECUTABLE, GG_FIELD_PROCESS_EXECUTABLE_NAME,
     GG_FIELD_PROCESS_EXECUTABLE_PATH, GG_FIELD_PROCESS_COMMAND_LINE,
     GG_FIELD_PROCESS_ARGUMENTS, GG_FIELD_PROCESS_ARGUMENTS_TRUNCATED,
+    GG_FIELD_PROCESS_EXECUTABLE_MEMORY_BACKED,
+    GG_FIELD_PROCESS_EXECUTABLE_UNLINKED, GG_FIELD_PROCESS_ACCESS_WRITE,
     GG_FIELD_PROCESS_UID, GG_FIELD_PROCESS_GID, GG_FIELD_PROCESS_EUID,
     GG_FIELD_PROCESS_EGID, GG_FIELD_PARENT, GG_FIELD_PARENT_NAME,
     GG_FIELD_PARENT_EXECUTABLE_NAME, GG_FIELD_PARENT_EXECUTABLE_PATH,
@@ -143,6 +161,16 @@ enum gg_field_id {
     GG_FIELD_MEMORY_READ, GG_FIELD_MEMORY_WRITE, GG_FIELD_MEMORY_EXECUTE,
     GG_FIELD_MEMORY_REGION, GG_FIELD_NETWORK_FAMILY, GG_FIELD_NETWORK_ADDRESS,
     GG_FIELD_NETWORK_PORT, GG_FIELD_NETWORK_LOOPBACK, GG_FIELD_NETWORK_PRIVATE,
+    GG_FIELD_FILE_OWNER_NAME,
+    GG_FIELD_PROCESS_PATH,
+    GG_FIELD_PROCESS_PARENT_NAME,
+    GG_FIELD_PROCESS_PARENT_PATH,
+    GG_FIELD_PROCESS_USER_NAME,
+    GG_FIELD_NETWORK_PROTOCOL,
+    GG_FIELD_NETWORK_SOURCE_IP,
+    GG_FIELD_NETWORK_SOURCE_PORT,
+    GG_FIELD_NETWORK_DESTINATION_IP,
+    GG_FIELD_NETWORK_DESTINATION_PORT,
     GG_FIELD_COUNT,
 };
 #define GG_SOURCE_MASK_FILE (1u << GG_SOURCE_FILE)
@@ -173,13 +201,15 @@ struct gg_compiled_step {
     uint8_t source;
     uint32_t root_node;
     uint32_t name_offset, name_size;
+    uint32_t operation_all_mask;
 };
 struct gg_compiled_rule {
     uint32_t identifier_offset, identifier_size, author_offset, author_size;
+    uint32_t metadata_id_offset, metadata_id_size;
     uint32_t title_offset, title_size, description_offset, description_size;
     uint32_t first_step, step_count;
     uint64_t window_ns, capabilities;
-    uint8_t severity, confidence, is_sequence;
+    uint8_t severity, confidence, is_sequence, actions;
 };
 struct gg_rule_image {
     uint32_t magic, version, total_size, rule_count, step_count, node_count;

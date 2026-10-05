@@ -1,0 +1,9 @@
+version 1;
+
+rule TEMP_CREATE_EXEC_CONNECT {
+    Metadata { id "GGR-EXAMPLE-CORR-0001"; author "Example"; severity critical; confidence high; mitre ["T1105", "T1204.002", "T1071"]; }
+    Match file { file.path = "/tmp/*"; operation = "create"; }
+    Next process { process.path = "/tmp/*"; operation = "exec"; }
+    Next network { operation = "connect"; }
+    Action { alert; }
+}

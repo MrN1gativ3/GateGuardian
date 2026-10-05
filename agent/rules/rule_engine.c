@@ -25,9 +25,14 @@ struct gg_sequence_candidate {
     uint8_t step_index;
     uint8_t source;
     uint8_t object_mask;
+    bool operation_complete;
+    uint32_t operation_mask;
     uint64_t timestamp;
     uint64_t observation_id;
     struct gg_object_key objects[5];
+    bool has_memory_region;
+    bool resets_on_exec;
+    struct gg_memory_range memory_region;
     uint8_t evidence_count;
     uint32_t evidence[GG_MATCH_MAX_CONDITIONS];
 };
@@ -99,32 +104,21 @@ static bool wildcard_match(struct gg_string_view text,
         return false;
     for (pattern_index = 0; pattern_index < pattern.size; pattern_index++) {
         uint8_t token = pattern.data[pattern_index];
-        bool crosses_slash = false;
         memset(current, 0, (text.size + 1) * sizeof(*current));
         if (token == '\\' && pattern_index + 1 < pattern.size)
             token = pattern.data[++pattern_index];
         else if (token == '*') {
-            if (pattern_index + 1 < pattern.size &&
-                pattern.data[pattern_index + 1] == '*') {
-                crosses_slash = true;
-                pattern_index++;
-            }
             current[0] = previous[0];
             for (text_index = 1; text_index <= text.size; text_index++)
                 current[text_index] = previous[text_index] ||
-                    (current[text_index - 1] &&
-                     (crosses_slash || text.data[text_index - 1] != '/'));
+                    current[text_index - 1];
             memcpy(previous, current,
                    (text.size + 1) * sizeof(*previous));
             continue;
         }
         for (text_index = 1; text_index <= text.size; text_index++) {
-            if (token == '?')
-                current[text_index] = previous[text_index - 1] &&
-                                      text.data[text_index - 1] != '/';
-            else
-                current[text_index] = previous[text_index - 1] &&
-                                      text.data[text_index - 1] == token;
+            current[text_index] = previous[text_index - 1] &&
+                                  text.data[text_index - 1] == token;
         }
         memcpy(previous, current, (text.size + 1) * sizeof(*previous));
     }
@@ -180,6 +174,14 @@ static bool range_overlaps(struct gg_memory_range left,
     uint64_t right_end = right.start > UINT64_MAX - right.length ?
                          UINT64_MAX : right.start + right.length;
     return left.start < right_end && right.start < left_end;
+}
+
+static bool range_within(struct gg_memory_range inner,
+                         struct gg_memory_range outer)
+{
+    return inner.length && outer.length && inner.start >= outer.start &&
+           inner.start - outer.start <= outer.length &&
+           inner.length <= outer.length - (inner.start - outer.start);
 }
 
 static struct gg_event_value evaluate(struct evaluation *evaluation,
@@ -278,6 +280,9 @@ static struct gg_event_value compare_values(
     case GG_OPERATOR_OVERLAPS:
         result = range_overlaps(left.range, right.range);
         break;
+    case GG_OPERATOR_WITHIN:
+        result = range_within(left.range, right.range);
+        break;
     default:
         evaluation->engine->totals.evaluation_errors++;
         return unavailable(GG_VALUE_BOOL);
@@ -351,6 +356,8 @@ static struct gg_event_value evaluate(struct evaluation *evaluation,
         return boolean_value(left.available);
     case GG_EXPRESSION_UNARY:
         left = evaluate(evaluation, node->left);
+        if (!left.available && node->operator == GG_OPERATOR_EXCLUDE_NOT)
+            return boolean_value(true);
         if (!left.available)
             return unavailable(GG_VALUE_BOOL);
         if (left.boolean)
@@ -358,9 +365,12 @@ static struct gg_event_value evaluate(struct evaluation *evaluation,
         add_evidence(evaluation, node);
         return boolean_value(true);
     case GG_EXPRESSION_BINARY:
-        /* Cross-step object joins are checked after local event filtering.
-         * The compiler only permits positive equality joins under AND. */
-        if (evaluation->local_only && node->operator == GG_OPERATOR_EQUAL &&
+        /* Cross-step relationships are checked after local event filtering.
+         * The compiler only permits positive typed joins under AND. */
+        if (evaluation->local_only &&
+            (node->operator == GG_OPERATOR_EQUAL ||
+             node->operator == GG_OPERATOR_OVERLAPS ||
+             node->operator == GG_OPERATOR_WITHIN) &&
             (evaluation->nodes[node->left].kind == GG_EXPRESSION_REFERENCE ||
              evaluation->nodes[node->right].kind == GG_EXPRESSION_REFERENCE))
             return boolean_value(true);
@@ -449,7 +459,6 @@ static bool cooldown_suppresses_hash(struct gg_engine *engine,
         }
         if (!entry->used) {
             replacement = index;
-            oldest = 0;
             break;
         }
         if (entry->timestamp < oldest) {
@@ -516,6 +525,16 @@ static void fill_candidate(struct gg_sequence_candidate *candidate,
         candidate->object_mask |= (uint8_t)(1u << index);
         candidate->objects[index] = value->object;
     }
+    if (event->values[GG_FIELD_MEMORY_REGION].available) {
+        candidate->has_memory_region = true;
+        candidate->resets_on_exec = true;
+        candidate->memory_region = event->values[GG_FIELD_MEMORY_REGION].range;
+    }
+    if (event->values[GG_FIELD_PROCESS_EXECUTABLE_MEMORY_BACKED].available &&
+        event->values[GG_FIELD_PROCESS_EXECUTABLE_MEMORY_BACKED].boolean &&
+        event->values[GG_FIELD_PROCESS_EXECUTABLE_UNLINKED].available &&
+        event->values[GG_FIELD_PROCESS_EXECUTABLE_UNLINKED].boolean)
+        candidate->resets_on_exec = true;
     candidate->evidence_count = (uint8_t)local_match->condition_count;
     memcpy(candidate->evidence, local_match->condition_indexes,
            local_match->condition_count * sizeof(candidate->evidence[0]));
@@ -530,13 +549,102 @@ static bool same_candidate(const struct gg_sequence_candidate *left,
            left->timestamp == right->timestamp &&
            left->observation_id == right->observation_id &&
            left->object_mask == right->object_mask &&
-           memcmp(left->objects, right->objects, sizeof(left->objects)) == 0;
+           left->operation_complete == right->operation_complete &&
+           left->operation_mask == right->operation_mask &&
+           memcmp(left->objects, right->objects, sizeof(left->objects)) == 0 &&
+           left->has_memory_region == right->has_memory_region &&
+           left->resets_on_exec == right->resets_on_exec &&
+           (!left->has_memory_region ||
+            (left->memory_region.start == right->memory_region.start &&
+             left->memory_region.length == right->memory_region.length));
 }
 
 static bool same_observation(const struct gg_sequence_candidate *left,
                              const struct gg_sequence_candidate *right)
 {
     return left->observation_id == right->observation_id;
+}
+
+static bool candidate_objects_equal(const struct gg_sequence_candidate *left,
+                                    enum gg_field_id left_field,
+                                    const struct gg_sequence_candidate *right,
+                                    enum gg_field_id right_field)
+{
+    struct gg_object_key left_object, right_object;
+    return candidate_object(left, left_field, &left_object) &&
+           candidate_object(right, right_field, &right_object) &&
+           object_equal(left_object, right_object);
+}
+
+/* Correlation keys remain private. Adjacent stages must share a process,
+ * process lineage, or executable/file identity. */
+static bool candidates_related(const struct gg_sequence_candidate *left,
+                               const struct gg_sequence_candidate *right)
+{
+    return candidate_objects_equal(left, GG_FIELD_ACTOR,
+                                   right, GG_FIELD_ACTOR) ||
+           candidate_objects_equal(left, GG_FIELD_FILE,
+                                   right, GG_FIELD_EXECUTABLE) ||
+           candidate_objects_equal(left, GG_FIELD_EXECUTABLE,
+                                   right, GG_FIELD_FILE) ||
+           candidate_objects_equal(left, GG_FIELD_ACTOR,
+                                   right, GG_FIELD_PARENT) ||
+           candidate_objects_equal(left, GG_FIELD_PARENT,
+                                   right, GG_FIELD_ACTOR);
+}
+
+static bool candidates_same_context(const struct gg_sequence_candidate *left,
+                                    const struct gg_sequence_candidate *right)
+{
+    struct gg_object_key unused;
+    if (candidate_object(left, GG_FIELD_FILE, &unused) &&
+        candidate_object(right, GG_FIELD_FILE, &unused))
+        return candidate_objects_equal(left, GG_FIELD_FILE,
+                                       right, GG_FIELD_FILE);
+    if (candidate_object(left, GG_FIELD_EXECUTABLE, &unused) &&
+        candidate_object(right, GG_FIELD_EXECUTABLE, &unused))
+        return candidate_objects_equal(left, GG_FIELD_EXECUTABLE,
+                                       right, GG_FIELD_EXECUTABLE);
+    return candidate_objects_equal(left, GG_FIELD_ACTOR,
+                                   right, GG_FIELD_ACTOR);
+}
+
+static uint32_t event_operation_bit(const struct gg_event_view *event)
+{
+    static const char *const file[] = {
+        "open", "read", "write", "create", "delete", "rename", "link",
+        "symlink", "mkdir", "rmdir", "chmod", "chown", "truncate",
+    };
+    static const char *const process[] = {
+        "fork", "exec", "exit", "ptrace", "process_vm_write", "mmap",
+        "mprotect", "pkey_mprotect", "munmap",
+    };
+    static const char *const network[] = {"connect", "bind", "accept"};
+    const char *const *names;
+    size_t count, index;
+    const struct gg_event_value *operation =
+        &event->values[GG_FIELD_EVENT_OPERATION];
+
+    if (!operation->available)
+        return 0;
+    if (event->source == GG_SOURCE_FILE) {
+        names = file;
+        count = sizeof(file) / sizeof(file[0]);
+    } else if (event->source == GG_SOURCE_PROCESS) {
+        names = process;
+        count = sizeof(process) / sizeof(process[0]);
+    } else {
+        names = network;
+        count = sizeof(network) / sizeof(network[0]);
+    }
+    for (index = 0; index < count; index++) {
+        struct gg_string_view value = {
+            (const uint8_t *)names[index], strlen(names[index])
+        };
+        if (string_equal(operation->string, value))
+            return 1u << index;
+    }
+    return 0;
 }
 
 static void add_candidate_evidence(struct gg_sequence_candidate *candidate,
@@ -610,6 +718,37 @@ static struct gg_sequence_candidate *store_sequence_candidate(
     return &engine->sequence[index];
 }
 
+static struct gg_sequence_candidate *accumulate_operations(
+    struct gg_engine *engine, struct gg_sequence_candidate *candidate,
+    const struct gg_event_view *event, uint32_t required_mask)
+{
+    size_t index, evidence;
+
+    candidate->operation_mask = event_operation_bit(event);
+    candidate->operation_complete = !required_mask ||
+        (candidate->operation_mask & required_mask) == required_mask;
+    if (!required_mask)
+        return store_sequence_candidate(engine, candidate);
+
+    for (index = 0; index < engine->sequence_capacity; index++) {
+        struct gg_sequence_candidate *stored = &engine->sequence[index];
+        if (!stored->used || stored->operation_complete ||
+            stored->rule_index != candidate->rule_index ||
+            stored->step_index != candidate->step_index ||
+            !candidates_same_context(stored, candidate))
+            continue;
+        stored->operation_mask |= candidate->operation_mask;
+        stored->timestamp = candidate->timestamp;
+        stored->observation_id = candidate->observation_id;
+        for (evidence = 0; evidence < candidate->evidence_count; evidence++)
+            add_candidate_evidence(stored, candidate->evidence[evidence]);
+        stored->operation_complete =
+            (stored->operation_mask & required_mask) == required_mask;
+        return stored;
+    }
+    return store_sequence_candidate(engine, candidate);
+}
+
 static bool sequence_joins_match(
     const struct gg_compiled_expression *nodes, uint32_t node_index,
     struct gg_sequence_candidate *current,
@@ -625,7 +764,9 @@ static bool sequence_joins_match(
     if (node->operator == GG_OPERATOR_AND)
         return sequence_joins_match(nodes, node->left, current, selected) &&
                sequence_joins_match(nodes, node->right, current, selected);
-    if (node->operator != GG_OPERATOR_EQUAL)
+    if (node->operator != GG_OPERATOR_EQUAL &&
+        node->operator != GG_OPERATOR_OVERLAPS &&
+        node->operator != GG_OPERATOR_WITHIN)
         return true;
     left = &nodes[node->left];
     right = &nodes[node->right];
@@ -642,13 +783,31 @@ static bool sequence_joins_match(
         reference->reference_step >= GG_MAX_RULE_STEPS)
         return false;
     prior = selected[reference->reference_step];
-    if (!prior ||
-        !candidate_object(current, (enum gg_field_id)field->field_id,
-                          &current_object) ||
-        !candidate_object(prior, (enum gg_field_id)reference->field_id,
-                          &prior_object) ||
-        !object_equal(current_object, prior_object))
+    if (!prior)
         return false;
+    if (node->operator == GG_OPERATOR_OVERLAPS ||
+        node->operator == GG_OPERATOR_WITHIN) {
+        if (field->field_id != GG_FIELD_MEMORY_REGION ||
+            reference->field_id != GG_FIELD_MEMORY_REGION ||
+            !current->has_memory_region || !prior->has_memory_region)
+            return false;
+        if (node->operator == GG_OPERATOR_OVERLAPS) {
+            if (!range_overlaps(current->memory_region, prior->memory_region))
+                return false;
+        } else if (left->kind == GG_EXPRESSION_REFERENCE) {
+            if (!range_within(prior->memory_region, current->memory_region))
+                return false;
+        } else if (!range_within(current->memory_region, prior->memory_region)) {
+            return false;
+        }
+    } else if (!candidate_object(current, (enum gg_field_id)field->field_id,
+                                 &current_object) ||
+               !candidate_object(prior,
+                                 (enum gg_field_id)reference->field_id,
+                                 &prior_object) ||
+               !object_equal(current_object, prior_object)) {
+        return false;
+    }
     add_candidate_evidence(current, node_index);
     return true;
 }
@@ -683,6 +842,11 @@ static uint64_t sequence_hash(const struct sequence_search *search)
             hash = mix_hash(hash, candidate->objects[object].first);
             hash = mix_hash(hash, candidate->objects[object].second);
         }
+        if (candidate->has_memory_region) {
+            hash = mix_hash(hash, GG_FIELD_MEMORY_REGION);
+            hash = mix_hash(hash, candidate->memory_region.start);
+            hash = mix_hash(hash, candidate->memory_region.length);
+        }
     }
     return hash;
 }
@@ -702,8 +866,15 @@ static void emit_sequence(struct sequence_search *search)
     match.identifier = (const uint8_t *)search->engine->image +
                        search->rule->identifier_offset;
     match.identifier_size = search->rule->identifier_size;
+    match.metadata_id = (const uint8_t *)search->engine->image +
+                        search->rule->metadata_id_offset;
+    match.metadata_id_size = search->rule->metadata_id_size;
+    match.author = (const uint8_t *)search->engine->image +
+                   search->rule->author_offset;
+    match.author_size = search->rule->author_size;
     match.severity = (enum gg_severity)search->rule->severity;
     match.confidence = (enum gg_confidence)search->rule->confidence;
+    match.actions = search->rule->actions;
     match.event = search->event;
     match.sequence_step_count = search->rule->step_count;
     for (index = 0; index < search->rule->step_count; index++) {
@@ -739,7 +910,8 @@ static void search_sequence(struct sequence_search *search, size_t step_index,
         struct gg_sequence_candidate *candidate =
             &search->engine->sequence[index];
         if (!candidate->used || candidate->rule_index != search->rule_index ||
-            candidate->step_index != step_index)
+            candidate->step_index != step_index ||
+            !candidate->operation_complete)
             continue;
         if (++search->examined > GG_SEQUENCE_SEARCH_LIMIT) {
             search->engine->totals.sequence_search_limited++;
@@ -753,6 +925,9 @@ static void search_sequence(struct sequence_search *search, size_t step_index,
             continue;
         if (step_index &&
             candidate->timestamp < search->selected[step_index - 1]->timestamp)
+            continue;
+        if (step_index &&
+            !candidates_related(search->selected[step_index - 1], candidate))
             continue;
         if (step_index &&
             candidate->timestamp - search->selected[0]->timestamp >
@@ -811,11 +986,14 @@ static int observe_sequence(struct gg_engine *engine,
             continue;
         fill_candidate(&value, rule_index, (uint8_t)step_index,
                        observation_id, event, &local_match);
-        stored = store_sequence_candidate(engine, &value);
+        stored = accumulate_operations(engine, &value, event,
+                                       step->operation_all_mask);
         if (!stored) {
             engine->totals.evaluation_errors++;
             continue;
         }
+        if (!stored->operation_complete)
+            continue;
         search = (struct sequence_search){
             .engine = engine, .rule = rule, .steps = steps, .nodes = nodes,
             .rule_index = rule_index, .inserted = stored, .event = event,
@@ -825,6 +1003,33 @@ static int observe_sequence(struct gg_engine *engine,
         emitted += search.emitted;
     }
     return emitted;
+}
+
+static void invalidate_previous_image(struct gg_engine *engine,
+                                      const struct gg_event_view *event)
+{
+    const struct gg_event_value *operation =
+        &event->values[GG_FIELD_EVENT_OPERATION];
+    const struct gg_event_value *actor = &event->values[GG_FIELD_ACTOR];
+    size_t index;
+
+    if (event->source != GG_SOURCE_PROCESS || !operation->available ||
+        !actor->available ||
+        !string_equal(operation->string,
+                      (struct gg_string_view){(const uint8_t *)"exec", 4}))
+        return;
+    for (index = 0; index < engine->sequence_capacity; index++) {
+        struct gg_sequence_candidate *candidate = &engine->sequence[index];
+        struct gg_object_key candidate_actor;
+
+        if (!candidate->used || !candidate->resets_on_exec ||
+            candidate->timestamp >= event->timestamp ||
+            !candidate_object(candidate, GG_FIELD_ACTOR, &candidate_actor) ||
+            !object_equal(candidate_actor, actor->object))
+            continue;
+        candidate->used = false;
+        engine->totals.sequence_invalidated++;
+    }
 }
 
 int gg_engine_init(struct gg_engine *engine, const struct gg_rule_image *image)
@@ -858,6 +1063,7 @@ int gg_engine_observe(struct gg_engine *engine,
 
     if (!engine || !engine->image || !event || !callback)
         return -EINVAL;
+    invalidate_previous_image(engine, event);
     rules = image_rules(engine->image);
     steps = image_steps(engine->image);
     nodes = image_nodes(engine->image);
@@ -884,8 +1090,14 @@ int gg_engine_observe(struct gg_engine *engine,
         match.identifier = (const uint8_t *)engine->image +
                            rule->identifier_offset;
         match.identifier_size = rule->identifier_size;
+        match.metadata_id = (const uint8_t *)engine->image +
+                            rule->metadata_id_offset;
+        match.metadata_id_size = rule->metadata_id_size;
+        match.author = (const uint8_t *)engine->image + rule->author_offset;
+        match.author_size = rule->author_size;
         match.severity = (enum gg_severity)rule->severity;
         match.confidence = (enum gg_confidence)rule->confidence;
+        match.actions = rule->actions;
         match.event = event;
         evaluation = (struct evaluation){
             .image = engine->image, .nodes = nodes, .event = event,
@@ -894,6 +1106,29 @@ int gg_engine_observe(struct gg_engine *engine,
         result = evaluate(&evaluation, step->root_node);
         if (!result.available || !result.boolean)
             continue;
+        if (step->operation_all_mask) {
+            struct gg_sequence_candidate value, *stored;
+            size_t evidence;
+            fill_candidate(&value, (uint32_t)rule_index, 0,
+                           ++engine->sequence_observation_id, event, &match);
+            stored = accumulate_operations(engine, &value, event,
+                                           step->operation_all_mask);
+            if (!stored) {
+                engine->totals.evaluation_errors++;
+                continue;
+            }
+            if (!stored->operation_complete)
+                continue;
+            match.condition_count = 0;
+            for (evidence = 0; evidence < stored->evidence_count &&
+                               evidence < GG_MATCH_MAX_CONDITIONS; evidence++) {
+                uint32_t node_index = stored->evidence[evidence];
+                match.condition_indexes[evidence] = node_index;
+                match.conditions[evidence] = nodes[node_index].location;
+                match.condition_count++;
+            }
+            stored->used = false;
+        }
         if (cooldown_suppresses(engine, (uint32_t)rule_index, event)) {
             engine->totals.suppressed++;
             continue;

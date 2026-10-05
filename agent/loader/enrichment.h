@@ -2,12 +2,14 @@
 #define GATEGUARDIAN_ENRICHMENT_H
 
 #include "../include/events.h"
+#include "../rules/rule_event.h"
 #include "normalize.h"
 
 #include <stdbool.h>
 
 #define ENRICHMENT_PROCESS_CAPACITY 256
 #define ENRICHMENT_EXECUTABLE_CAPACITY 512
+#define ENRICHMENT_COMMAND_LINE_CAPACITY 1025
 
 enum enrichment_source {
     ENRICHMENT_SOURCE_EVENT,
@@ -29,6 +31,7 @@ struct process_identity {
     char comm[16];
     char executable[ENRICHMENT_EXECUTABLE_CAPACITY];
     char executable_name[256];
+    char command_line[ENRICHMENT_COMMAND_LINE_CAPACITY];
 };
 
 struct enrichment_cache {
@@ -53,7 +56,10 @@ void enrichment_observe_process(struct enrichment_cache *cache,
 int enrichment_enable_proc(struct enrichment_cache *cache);
 const struct process_identity *enrichment_lookup(struct enrichment_cache *cache,
                                                  const struct normalized_event *event);
-void print_enrichment(struct enrichment_cache *cache,
-                      const struct normalized_event *event);
+const struct process_identity *print_enrichment(
+    struct enrichment_cache *cache, const struct normalized_event *event);
+void enrichment_rule_context(struct enrichment_cache *cache,
+                             const struct process_identity *identity,
+                             struct gg_process_context *context);
 
 #endif

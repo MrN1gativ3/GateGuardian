@@ -3,8 +3,8 @@
 #include "output.h"
 #include "normalize.h"
 #include "enrichment.h"
-#include "detection.h"
 #include "alerts.h"
+#include "../rules/rule_runtime.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -59,15 +59,17 @@ int network_event_handler(void *ctx, void *data, size_t len)
     }
     const char *result = normalized.outcome == EVENT_OUTCOME_SUCCESS ? "success" :
                          normalized.outcome == EVENT_OUTCOME_PENDING ? "pending" : "error";
+    const char *protocol = event->protocol == IPPROTO_TCP ? "tcp" :
+                           event->protocol == IPPROTO_UDP ? "udp" : "unavailable";
     printf("%s MONOTONIC_NS=[%" PRIu64 "] SYSCALL_STARTED_NS=[%" PRIu64 "] "
            "PID=[%u] TGID=[%u] UID=[%u] GID=[%u] PROCESS_START_NS=[%" PRIu64 "] "
            "CAPTURE_ERRORS=[%u] PHASE=[completed] SOCKET_FD=[%d] "
-           "SYSCALL_RET=[%" PRId64 "] RESULT=[%s] FAMILY=[%s] "
+           "SYSCALL_RET=[%" PRId64 "] RESULT=[%s] PROTOCOL=[%s] FAMILY=[%s] "
            "ADDRESS_ROLE=[%s] ADDRESS=[%s] PORT=[%u] ADDRESS_LENGTH=[%u]",
            name, event->timestamp, event->syscall_started_ns,
            event->pid, event->tgid, event->uid, event->gid, event->process_start_ns,
            event->capture_errors, event->socket_fd, event->syscall_ret, result,
-           family, role, address, ntohs(event->port), event->address_length);
+           protocol, family, role, address, ntohs(event->port), event->address_length);
     print_text_field("COMM", event->comm, sizeof(event->comm));
     if (event->address_family == AF_INET6)
         printf(" SCOPE_ID=[%u]", event->scope_id);
@@ -77,11 +79,17 @@ int network_event_handler(void *ctx, void *data, size_t len)
         printf(" ERRNO=[%" PRIu64 "]", (uint64_t)(-(event->syscall_ret + 1)) + 1);
     printf(" SOURCE=[%s] OUTCOME=[%s]", event_source_name(normalized.source),
            event_outcome_name(normalized.outcome));
-    print_enrichment(context ? context->enrichment : NULL, &normalized);
+    const struct process_identity *identity = print_enrichment(
+        context ? context->enrichment : NULL, &normalized);
+    struct gg_process_context process = {0};
+    enrichment_rule_context(context ? context->enrichment : NULL,
+                            identity, &process);
     putchar('\n');
-    if (context && context->detector)
-        emit_alerts(detect_network(context->detector, event), event->timestamp,
-                    event->pid, event->tgid, event->process_start_ns,
-                    event->comm, name);
+    if (context && context->rules) {
+        int rule_result = gg_rule_runtime_observe_network(
+            context->rules, event, &process, emit_rule_match, context->rules);
+        if (rule_result < 0)
+            return rule_result;
+    }
     return ferror(stdout) ? -EIO : 0;
 }

@@ -1,0 +1,10 @@
+version 1;
+
+rule SHELL_OUTBOUND_CONNECTION {
+    Metadata { id "GGR-EXAMPLE-NET-0001"; author "Example"; severity high; confidence medium; mitre ["T1071"]; }
+    Match network {
+        process.name = ["bash", "sh"];
+        operation = "connect";
+    }
+    Action { alert; }
+}

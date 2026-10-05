@@ -44,20 +44,28 @@ GateGuardian is currently focused on building the core telemetry and event colle
   - mkdir / rmdir, chmod / chown
 - Network monitoring  **✅Core complete**
   - IPv4 / IPv6 bind, connect, and accept
+  - TCP / UDP protocol
 - Unified collector and event normalization  **✅Done**
 - Process identity enrichment  **✅Core complete**
-- Detection and correlation  **✅Core complete**
-  - process execution, memory, and process-access rules
-  - cross-sensor memory-execution and network rules
+- Detection engine  **✅Done**
+  - file, process, and network detection
+  - exclusions and operation matching
+- Correlation engine  **✅Done**
+  - ordered cross-sensor detection
+  - bounded correlation state
+- GGR rule language  **✅Core complete**
+  - rule validation and compilation
+  - 14 default detection rules
 - Alerting  **✅Done**
 - Response  **⏳Limited**
   - optional anonymous-memory execution policy
+  - GGR kernel blocking is pending
 
 **Planned:**
 
 - Syscall monitoring
 - Network traffic and DNS visibility
-- File detection rules and broader detection coverage
+- Broader detection coverage
 - General response actions
 - Process tree
 - Event storage

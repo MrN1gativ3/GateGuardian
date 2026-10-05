@@ -1,0 +1,11 @@
+version 1;
+
+rule SUSPICIOUS_SHELL_DOWNLOAD {
+    Metadata { id "GGR-EXAMPLE-PROC-0001"; author "Example"; severity high; confidence high; mitre ["T1059.004", "T1105"]; }
+    Match process {
+        process.name = ["bash", "sh"];
+        process.command_line = ["*curl*", "*wget*"];
+        operation = "exec";
+    }
+    Action { alert; }
+}

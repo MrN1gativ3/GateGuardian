@@ -8,6 +8,9 @@ agent/loader/loader
 agent/loader/file_event_loader
 agent/loader/a.out
 agent/rules/*_test
+agent/rules/ggrcheck
+agent/loader/*_test
+agent/rules/embedded_rules.c
 *.out
 
 # Editor / OS noise

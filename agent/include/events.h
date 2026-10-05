@@ -76,6 +76,8 @@ struct file_event {
     uint32_t rename_flags;
     uint32_t new_uid; /* UINT32_MAX means leave ownership unchanged. */
     uint32_t new_gid;
+    uint32_t owner_uid; /* Current inode owner when owner_valid is set. */
+    uint32_t owner_valid;
     uint32_t rdev; /* Device-node number, separate from filesystem dev. */
     int lsm_ret; /* Prior BPF LSM decision, not syscall outcome. */
 };
@@ -206,6 +208,7 @@ struct process_memory_event {
 enum network_capture_error {
     NETWORK_METADATA_ERROR = 1,
     NETWORK_ADDRESS_ERROR = 2,
+    NETWORK_PROTOCOL_ERROR = 4,
 };
 
 enum network_stat_index {
@@ -242,6 +245,7 @@ struct network_event {
     uint32_t address_family;
     uint32_t scope_id; /* IPv6 only. */
     uint16_t port;
+    uint16_t protocol; /* IPPROTO_TCP/IPPROTO_UDP; zero when unavailable. */
     uint8_t address[16];
     char comm[16];
 };

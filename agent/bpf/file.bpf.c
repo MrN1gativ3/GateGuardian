@@ -118,6 +118,8 @@ static __always_inline void capture_inode(struct file_event *event, struct dentr
         event->inode = BPF_CORE_READ(inode, i_ino);
         event->dev = BPF_CORE_READ(inode, i_sb, s_dev);
         event->mode = BPF_CORE_READ(inode, i_mode);
+        event->owner_uid = BPF_CORE_READ(inode, i_uid.val);
+        event->owner_valid = 1;
     }
 }
 

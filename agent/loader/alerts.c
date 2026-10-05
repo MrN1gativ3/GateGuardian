@@ -1,47 +1,79 @@
 #include "alerts.h"
-#include "output.h"
+#include "../rules/rule_runtime.h"
 
 #include <inttypes.h>
 #include <stdio.h>
 
-void emit_alerts(struct detection_result result, uint64_t timestamp,
-                 uint32_t pid, uint32_t tgid, uint64_t process_start_ns,
-                 const char *comm, const char *source)
+static const char *severity_name(enum gg_severity severity)
 {
-    static const struct {
-        uint32_t rule;
-        const char *name;
-        const char *severity;
-        const char *action;
-    } rules[] = {
-        {DETECT_ANONYMOUS_EXEC, "ANONYMOUS_MEMORY_EXEC", "medium", "observe"},
-        {DETECT_POLICY_BLOCK, "EXECUTION_POLICY_BLOCKED", "info", "blocked"},
-        {DETECT_WX_MEMORY, "WRITABLE_EXECUTABLE_REQUEST", "medium", "observe"},
-        {DETECT_WRITABLE_MMAP_EXEC, "WRITABLE_MMAP_THEN_EXEC", "medium", "observe"},
-        {DETECT_PROCESS_WRITE, "PROCESS_ACCESS_WRITE", "medium", "observe"},
-        {DETECT_MEMORY_EXEC_PROCESS_WRITE, "MEMORY_EXEC_THEN_PROCESS_WRITE", "high", "observe"},
-        {DETECT_ANONYMOUS_EXEC_NETWORK, "ANONYMOUS_EXEC_THEN_NETWORK", "high", "observe"},
-        {DETECT_EXEC_MEMORY_NETWORK, "EXECUTABLE_MEMORY_THEN_NETWORK", "high", "observe"},
+    static const char *const names[] = {
+        "info", "low", "medium", "high", "critical",
     };
+    return severity <= GG_SEVERITY_CRITICAL ? names[severity] : "unknown";
+}
 
-    for (size_t i = 0; i < sizeof(rules) / sizeof(rules[0]); i++) {
-        if (!(result.rules & rules[i].rule))
-            continue;
-        /* Timestamp + process birth + source identify the raw evidence record. */
-        printf("ALERT RULE=[%s] SEVERITY=[%s] ACTION=[%s] MONOTONIC_NS=[%" PRIu64 "] "
-               "PID=[%u] TGID=[%u] PROCESS_START_NS=[%" PRIu64 "] SOURCE=[%s]",
-               rules[i].name, rules[i].severity, rules[i].action, timestamp,
-               pid, tgid, process_start_ns, source);
-        print_text_field("COMM", comm, 16);
-        if (rules[i].rule == DETECT_WRITABLE_MMAP_EXEC)
-            printf(" PRIOR_MAPPING_NS=[%" PRIu64 "] PRIOR_MAPPING_ADDR=[0x%" PRIx64 "]",
-                   result.prior_mapping_ns, result.prior_mapping_address);
-        if (rules[i].rule == DETECT_MEMORY_EXEC_PROCESS_WRITE ||
-            rules[i].rule == DETECT_EXEC_MEMORY_NETWORK)
-            printf(" PRIOR_MEMORY_NS=[%" PRIu64 "]", result.prior_memory_ns);
-        if (rules[i].rule == DETECT_ANONYMOUS_EXEC_NETWORK)
-            printf(" PRIOR_ANONYMOUS_EXEC_NS=[%" PRIu64 "]",
-                   result.prior_anonymous_exec_ns);
-        putchar('\n');
+static const char *confidence_name(enum gg_confidence confidence)
+{
+    static const char *const names[] = {"low", "medium", "high"};
+    return confidence <= GG_CONFIDENCE_HIGH ? names[confidence] : "unknown";
+}
+
+static void print_rule_string(const char *name,
+                              const struct gg_event_value *value)
+{
+    if (!value->available)
+        return;
+    printf(" %s=[%.*s]", name, (int)value->string.size,
+           (const char *)value->string.data);
+}
+
+void emit_rule_match(const struct gg_rule_match *match, void *context)
+{
+    const struct gg_event_view *event;
+    const struct gg_rule_runtime *runtime = context;
+    const struct gg_event_value *actor;
+    const char *record_type;
+    size_t step;
+
+    if (!match || !match->event)
+        return;
+    event = match->event;
+    record_type = (match->actions & GG_ACTION_ALERT) ? "ALERT" : "RULE_MATCH";
+    printf("%s RULE=[%.*s] RULE_ID=[%.*s] SEVERITY=[%s] CONFIDENCE=[%s] "
+           "AUTHOR=[%.*s] ACTION_ALERT=[%u] ACTION_BLOCK=[%u] "
+           "MONOTONIC_NS=[%" PRIu64 "]",
+           record_type,
+           (int)match->identifier_size, (const char *)match->identifier,
+           (int)match->metadata_id_size, (const char *)match->metadata_id,
+           severity_name(match->severity), confidence_name(match->confidence),
+           (int)match->author_size, (const char *)match->author,
+           !!(match->actions & GG_ACTION_ALERT),
+           !!(match->actions & GG_ACTION_BLOCK),
+           event->timestamp);
+    if (runtime) {
+        size_t index;
+        printf(" PACK_REVISION=[%" PRIu64 "] PACK_HASH=[", runtime->revision);
+        for (index = 0; index < sizeof(runtime->source_hash); index++)
+            printf("%02x", runtime->source_hash[index]);
+        putchar(']');
     }
+    print_rule_string("SOURCE", &event->values[GG_FIELD_EVENT_SOURCE]);
+    print_rule_string("OPERATION", &event->values[GG_FIELD_EVENT_OPERATION]);
+    print_rule_string("OUTCOME", &event->values[GG_FIELD_EVENT_OUTCOME]);
+    print_rule_string("COMM", &event->values[GG_FIELD_PROCESS_NAME]);
+    actor = &event->values[GG_FIELD_ACTOR];
+    if (actor->available)
+        printf(" TGID=[%" PRIu64 "] PROCESS_START_NS=[%" PRIu64 "]",
+               actor->object.first, actor->object.second);
+    if (match->sequence_step_count) {
+        printf(" SEQUENCE_STEPS=[%zu]", match->sequence_step_count);
+        for (step = 0; step < match->sequence_step_count; step++)
+            printf(" STEP_%zu_NS=[%" PRIu64 "]", step + 1,
+                   match->sequence_timestamps[step]);
+    }
+    printf(" EVIDENCE_COUNT=[%zu]", match->condition_count);
+    for (step = 0; step < match->condition_count; step++)
+        printf(" EVIDENCE_%zu=[%u:%u]", step + 1,
+               match->conditions[step].line, match->conditions[step].column);
+    putchar('\n');
 }

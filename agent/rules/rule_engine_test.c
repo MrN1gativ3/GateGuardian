@@ -1,28 +1,24 @@
 #include "rule_event.h"
-#include "rules.h"
 
 #include <arpa/inet.h>
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
-#include <sys/mman.h>
 
 struct matches {
     size_t count;
-    char identifiers[8][64];
-    size_t evidence[8];
+    uint8_t actions;
+    char id[64];
 };
 
-static void record_match(const struct gg_rule_match *match, void *opaque)
+static void record(const struct gg_rule_match *match, void *opaque)
 {
     struct matches *matches = opaque;
-    assert(matches->count < 8);
-    assert(match->identifier_size < sizeof(matches->identifiers[0]));
-    memcpy(matches->identifiers[matches->count], match->identifier,
-           match->identifier_size);
-    matches->identifiers[matches->count][match->identifier_size] = 0;
-    matches->evidence[matches->count] = match->condition_count;
     matches->count++;
+    matches->actions = match->actions;
+    assert(match->metadata_id_size < sizeof(matches->id));
+    memcpy(matches->id, match->metadata_id, match->metadata_id_size);
+    matches->id[match->metadata_id_size] = 0;
 }
 
 static struct gg_rule_image *compile_rules(const char *source)
@@ -32,195 +28,166 @@ static struct gg_rule_image *compile_rules(const char *source)
     struct gg_rule_image *image = NULL;
     assert(gg_rules_parse("engine.ggr", (const uint8_t *)source,
                           strlen(source), &syntax, &diagnostics) == 0);
-    if (gg_rules_compile(syntax, &image, &diagnostics) != 0) {
-        size_t index;
-        for (index = 0; index < diagnostics.count; index++)
-            fprintf(stderr, "compile diagnostic at %u:%u: %s\n",
-                    diagnostics.items[index].location.line,
-                    diagnostics.items[index].location.column,
-                    diagnostics.items[index].message);
-        assert(image != NULL);
+    if (gg_rules_compile(syntax, &image, &diagnostics)) {
+        fprintf(stderr, "%s\n", diagnostics.items[0].message);
+        assert(0);
     }
     gg_syntax_pack_free(syntax);
     return image;
 }
 
-static void test_file_paths(void)
+static void set_string(struct gg_event_view *event, enum gg_field_id field,
+                       const char *value, enum gg_value_type type)
 {
-    struct file_event event = {
-        .timestamp = 1, .process_start_ns = 2, .tgid = 10,
-        .uid = 1000, .gid = 1000, .inode = 20, .dev = 30,
+    event->values[field] = (struct gg_event_value){
+        .type = type, .available = true,
+        .string = {(const uint8_t *)value, strlen(value)},
     };
-    struct gg_event_scratch scratch;
-    struct gg_event_view view;
-    struct gg_event_value value;
-
-    event.type = FILE_CREATE;
-    strcpy(event.path, "/tmp");
-    strcpy(event.file_name, "payload.bin");
-    strcpy(event.comm, "writer");
-    assert(gg_event_from_file(&event, &view, &scratch) == 0);
-    assert(gg_event_get(&view, GG_FIELD_FILE_FULL_PATH, &value));
-    assert(value.string.size == strlen("/tmp/payload.bin"));
-    assert(memcmp(value.string.data, "/tmp/payload.bin", value.string.size) == 0);
-
-    event.type = FILE_RENAME;
-    strcpy(event.path, "/tmp/old");
-    strcpy(event.file_name, "old.bin");
-    strcpy(event.new_path, "/opt/bin");
-    strcpy(event.new_file_name, "new.bin");
-    assert(gg_event_from_file(&event, &view, &scratch) == 0);
-    assert(gg_event_get(&view, GG_FIELD_FILE_FULL_PATH, &value));
-    assert(value.string.size == strlen("/opt/bin/new.bin"));
-    assert(gg_event_get(&view, GG_FIELD_FILE_SOURCE_FULL_PATH, &value));
-    assert(value.string.size == strlen("/tmp/old/old.bin"));
 }
 
-static void test_process_memory_and_network_views(void)
+static void set_object(struct gg_event_view *event, enum gg_field_id field,
+                       uint64_t first, uint64_t second,
+                       enum gg_value_type type)
 {
-    struct process_event process = {
-        .timestamp = 10, .process_start_ns = 20, .parent_start_ns = 5,
-        .pid = 50, .tgid = 50, .ppid = 2, .type = PROCESS_EXEC,
-        .executable_inode = 100, .executable_dev = 200, .argc = 3,
+    event->values[field] = (struct gg_event_value){
+        .type = type, .available = true, .object = {first, second},
     };
-    struct process_memory_event memory = {
-        .timestamp = 11, .process_start_ns = 20, .tgid = 50,
-        .type = PROCESS_MMAP, .syscall_ret = 0x8000, .length = 4096,
-        .requested_prot = PROT_READ | PROT_WRITE | PROT_EXEC,
-        .mmap_flags = MAP_PRIVATE | MAP_ANONYMOUS,
-    };
-    struct network_event network = {
-        .timestamp = 12, .process_start_ns = 20, .tgid = 50,
-        .type = NETWORK_CONNECT, .address_family = AF_INET,
-        .port = htons(443), .syscall_ret = 0,
-    };
+}
+
+static void file_event(struct gg_event_view *event, uint64_t timestamp,
+                       const char *operation, const char *path,
+                       uint64_t inode)
+{
+    memset(event, 0, sizeof(*event));
+    event->source = GG_SOURCE_FILE;
+    event->timestamp = timestamp;
+    set_string(event, GG_FIELD_EVENT_OPERATION, operation, GG_VALUE_STRING);
+    set_string(event, GG_FIELD_FILE_FULL_PATH, path, GG_VALUE_PATH);
+    set_string(event, GG_FIELD_FILE_NAME, "payload.sh", GG_VALUE_STRING);
+    set_string(event, GG_FIELD_PROCESS_NAME, "bash", GG_VALUE_STRING);
+    set_object(event, GG_FIELD_ACTOR, 10, 100, GG_VALUE_PROCESS_OBJECT);
+    set_object(event, GG_FIELD_FILE, 7, inode, GG_VALUE_FILE_OBJECT);
+}
+
+static void test_match_or_and_exclude(void)
+{
+    static const char source[] =
+        "version 1; rule FILE_RULE {"
+        " Metadata { id \"GGR-FILE-0001\"; author \"GateGuardian\"; severity high; confidence high; mitre [\"T1059.004\"]; }"
+        " Match file { file.name = [\"*.sh\", \"*.py\"]; file.path = \"/tmp/*\"; operation = [\"create\", \"write\"]; }"
+        " Exclude file { process.name = \"trusted\"; process.path = \"/opt/trusted\"; }"
+        " Action { alert; block; } }";
+    struct gg_rule_image *image = compile_rules(source);
+    struct gg_engine engine;
+    struct gg_event_view event;
+    struct matches matches = {0};
+    assert(gg_engine_init(&engine, image) == 0);
+
+    file_event(&event, 1, "create", "/tmp/nested/payload.sh", 20);
+    /* Missing exclusion context cannot suppress a positive match. */
+    assert(gg_engine_observe(&engine, &event, record, &matches) == 1);
+    assert(matches.count == 1);
+    assert(matches.actions == (GG_ACTION_ALERT | GG_ACTION_BLOCK));
+    assert(strcmp(matches.id, "GGR-FILE-0001") == 0);
+
+    file_event(&event, 40000000000ULL, "write", "/tmp/payload.sh", 21);
+    set_string(&event, GG_FIELD_PROCESS_NAME, "trusted", GG_VALUE_STRING);
+    set_string(&event, GG_FIELD_PROCESS_PATH, "/opt/trusted", GG_VALUE_PATH);
+    assert(gg_engine_observe(&engine, &event, record, &matches) == 0);
+    assert(matches.count == 1);
+
+    gg_engine_destroy(&engine);
+    gg_rule_image_free(image);
+}
+
+static void test_public_event_fields(void)
+{
     struct gg_event_scratch scratch;
     struct gg_event_view view;
     struct gg_event_value value;
-    static const char arguments[] = "bash\0-c\0curl example\0";
+    struct file_event file = {
+        .timestamp = 1, .process_start_ns = 2, .tgid = 10,
+        .uid = 1000, .type = FILE_WRITE, .inode = 20, .dev = 7,
+        .mode = 0755, .owner_uid = 0, .owner_valid = 1,
+    };
+    struct process_event process = {
+        .timestamp = 2, .process_start_ns = 3, .parent_start_ns = 1,
+        .tgid = 11, .ppid = 1, .uid = 0, .type = PROCESS_EXEC,
+    };
+    struct network_event network = {
+        .timestamp = 3, .process_start_ns = 3, .tgid = 11,
+        .uid = 0, .type = NETWORK_CONNECT, .address_family = AF_INET,
+        .port = htons(443), .protocol = IPPROTO_TCP,
+    };
+
+    strcpy(file.path, "/tmp/payload");
+    strcpy(file.file_name, "payload");
+    strcpy(file.comm, "writer");
+    assert(gg_event_from_file(&file, &view, &scratch) == 0);
+    assert(gg_event_get(&view, GG_FIELD_FILE_OWNER_NAME, &value));
+    assert(value.string.size == 1 && value.string.data[0] == '0');
 
     strcpy(process.comm, "bash");
     strcpy(process.parent_comm, "systemd");
     strcpy(process.filename, "/usr/bin/bash");
     strcpy(process.executable_name, "bash");
-    memcpy(process.args, arguments, sizeof(arguments));
-    process.args_size = sizeof(arguments) - 1;
     assert(gg_event_from_process(&process, &view, &scratch) == 0);
-    assert(gg_event_get(&view, GG_FIELD_PROCESS_ARGUMENTS, &value));
-    assert(value.strings.count == 3);
-    assert(gg_event_get(&view, GG_FIELD_PARENT, &value));
-    assert(!gg_event_get(&view, GG_FIELD_TARGET, &value));
+    assert(gg_event_get(&view, GG_FIELD_PROCESS_PATH, &value));
+    assert(gg_event_get(&view, GG_FIELD_PROCESS_PARENT_NAME, &value));
+    assert(gg_event_get(&view, GG_FIELD_PROCESS_USER_NAME, &value));
+    {
+        static const uint8_t parent_name[] = "systemd";
+        static const uint8_t parent_path[] = "/usr/lib/systemd/systemd";
+        struct gg_process_context context = {
+            .parent_name = {parent_name, sizeof(parent_name) - 1},
+            .parent_path = {parent_path, sizeof(parent_path) - 1},
+        };
+        gg_event_apply_process_context(&view, &context);
+        assert(gg_event_get(&view, GG_FIELD_PROCESS_PARENT_PATH, &value));
+        assert(value.string.size == sizeof(parent_path) - 1);
+    }
 
-    assert(gg_event_from_memory(&memory, &view, &scratch) == 0);
-    assert(gg_event_get(&view, GG_FIELD_MEMORY_ANONYMOUS, &value) && value.boolean);
-    assert(gg_event_get(&view, GG_FIELD_MEMORY_EXECUTE, &value) && value.boolean);
-    assert(gg_event_get(&view, GG_FIELD_MEMORY_REGION, &value));
-    assert(value.range.start == 0x8000 && value.range.length == 4096);
-
-    memory.type = PROCESS_MPROTECT;
-    memory.address = 0x9000;
-    memory.syscall_ret = 0;
-    assert(gg_event_from_memory(&memory, &view, &scratch) == 0);
-    assert(!gg_event_get(&view, GG_FIELD_MEMORY_ANONYMOUS, &value));
-    memory.type = PROCESS_MUNMAP;
-    assert(gg_event_from_memory(&memory, &view, &scratch) == 0);
-    assert(!gg_event_get(&view, GG_FIELD_MEMORY_EXECUTE, &value));
-
-    assert(inet_pton(AF_INET, "10.1.2.3", network.address) == 1);
     strcpy(network.comm, "curl");
+    assert(inet_pton(AF_INET, "10.10.10.4", network.address) == 1);
     assert(gg_event_from_network(&network, &view, &scratch) == 0);
-    assert(gg_event_get(&view, GG_FIELD_NETWORK_PORT, &value));
+    assert(gg_event_get(&view, GG_FIELD_NETWORK_DESTINATION_IP, &value));
+    assert(value.string.size == strlen("10.10.10.4"));
+    assert(gg_event_get(&view, GG_FIELD_NETWORK_DESTINATION_PORT, &value));
     assert(value.integer == 443);
-    assert(gg_event_get(&view, GG_FIELD_NETWORK_PRIVATE, &value) && value.boolean);
+    assert(gg_event_get(&view, GG_FIELD_NETWORK_PROTOCOL, &value));
+    assert(value.string.size == 3 && !memcmp(value.string.data, "tcp", 3));
 }
 
-static void test_standalone_matches_and_cooldown(void)
+static void test_operation_all_same_object(void)
 {
     static const char source[] =
-        "version 1;"
-        " rule exact_file { author \"A\"; created \"2026-10-05\"; modified \"2026-10-05\"; severity high; confidence high;"
-        "  match file where operation == \"create\" and file.full_path == \"/tmp/payload.bin\"; }"
-        " rule path_boundary { author \"A\"; created \"2026-10-05\"; modified \"2026-10-05\"; severity low; confidence high;"
-        "  match file where file.full_path matches \"/tmp/*\"; }"
-        " rule missing_target { author \"A\"; created \"2026-10-05\"; modified \"2026-10-05\"; severity low; confidence low;"
-        "  match process where not (target.name == \"sshd\"); }"
-        " rule shell_command { author \"A\"; created \"2026-10-05\"; modified \"2026-10-05\"; severity medium; confidence high;"
-        "  match process where operation == \"exec\" and process.command_line contains \"curl\" and not process.arguments_truncated; }"
-        " rule anonymous_wx { author \"A\"; created \"2026-10-05\"; modified \"2026-10-05\"; severity high; confidence high;"
-        "  match process where operation == \"mmap\" and event.outcome == \"success\" and memory.anonymous and memory.write and memory.execute; }"
-        " rule private_connect { author \"A\"; created \"2026-10-05\"; modified \"2026-10-05\"; severity low; confidence high;"
-        "  match network where operation == \"connect\" and event.outcome == \"success\" and network.address in cidr\"10.0.0.0/8\" and network.port == 443; }";
+        "version 1; rule WRITE_SET {"
+        " Metadata { id \"GGR-FILE-0002\"; author \"GateGuardian\"; severity medium; confidence high; mitre []; }"
+        " Match file { file.path = \"/tmp/*\"; operation = [\"create\" && \"write\"]; }"
+        " Action { alert; } }";
     struct gg_rule_image *image = compile_rules(source);
     struct gg_engine engine;
+    struct gg_event_view event;
     struct matches matches = {0};
-    struct gg_event_scratch scratch;
-    struct gg_event_view view;
-    struct file_event event = {
-        .timestamp = 1000000000ULL, .process_start_ns = 2, .tgid = 10,
-        .inode = 20, .dev = 30, .type = FILE_CREATE,
-    };
-    struct process_event process = {
-        .timestamp = 2000000000ULL, .process_start_ns = 3, .tgid = 11,
-        .type = PROCESS_EXEC, .argc = 3,
-    };
-    struct process_memory_event memory = {
-        .timestamp = 3000000000ULL, .process_start_ns = 3, .tgid = 11,
-        .type = PROCESS_MMAP, .syscall_ret = 0x9000, .length = 4096,
-        .requested_prot = PROT_WRITE | PROT_EXEC,
-        .mmap_flags = MAP_PRIVATE | MAP_ANONYMOUS,
-    };
-    struct network_event network = {
-        .timestamp = 4000000000ULL, .process_start_ns = 3, .tgid = 11,
-        .type = NETWORK_CONNECT, .address_family = AF_INET,
-        .port = htons(443), .syscall_ret = 0,
-    };
-    static const char arguments[] = "bash\0-c\0curl example\0";
-
-    strcpy(event.path, "/tmp");
-    strcpy(event.file_name, "payload.bin");
     assert(gg_engine_init(&engine, image) == 0);
-    assert(gg_event_from_file(&event, &view, &scratch) == 0);
-    assert(gg_engine_observe(&engine, &view, record_match, &matches) == 2);
-    assert(matches.count == 2 && matches.evidence[0] > 0);
-    event.timestamp++;
-    assert(gg_event_from_file(&event, &view, &scratch) == 0);
-    assert(gg_engine_observe(&engine, &view, record_match, &matches) == 0);
-    event.timestamp += 31000000000ULL;
-    assert(gg_event_from_file(&event, &view, &scratch) == 0);
-    assert(gg_engine_observe(&engine, &view, record_match, &matches) == 2);
 
-    strcpy(event.path, "/tmp/a");
-    strcpy(event.file_name, "nested.bin");
-    event.timestamp += 31000000000ULL;
-    assert(gg_event_from_file(&event, &view, &scratch) == 0);
-    assert(gg_engine_observe(&engine, &view, record_match, &matches) == 0);
+    file_event(&event, 1, "write", "/tmp/payload.sh", 20);
+    assert(gg_engine_observe(&engine, &event, record, &matches) == 0);
+    file_event(&event, 2, "create", "/tmp/other.sh", 21);
+    assert(gg_engine_observe(&engine, &event, record, &matches) == 0);
+    file_event(&event, 3, "create", "/tmp/payload.sh", 20);
+    assert(gg_engine_observe(&engine, &event, record, &matches) == 1);
+    assert(matches.count == 1);
 
-    strcpy(process.comm, "bash");
-    memcpy(process.args, arguments, sizeof(arguments));
-    process.args_size = sizeof(arguments) - 1;
-    assert(gg_event_from_process(&process, &view, &scratch) == 0);
-    assert(gg_engine_observe(&engine, &view, record_match, &matches) == 1);
-
-    strcpy(memory.comm, "jit");
-    assert(gg_event_from_memory(&memory, &view, &scratch) == 0);
-    assert(gg_engine_observe(&engine, &view, record_match, &matches) == 1);
-
-    strcpy(network.comm, "curl");
-    assert(inet_pton(AF_INET, "10.1.2.3", network.address) == 1);
-    assert(gg_event_from_network(&network, &view, &scratch) == 0);
-    assert(gg_engine_observe(&engine, &view, record_match, &matches) == 1);
-    assert(matches.count == 7);
-    assert(engine.totals.suppressed == 2);
-    assert(engine.totals.unavailable > 0);
     gg_engine_destroy(&engine);
     gg_rule_image_free(image);
 }
 
 int main(void)
 {
-    test_file_paths();
-    test_process_memory_and_network_views();
-    test_standalone_matches_and_cooldown();
-    puts("PASS: event views, standalone evaluation, evidence, and cooldown");
+    test_public_event_fields();
+    test_match_or_and_exclude();
+    test_operation_all_same_object();
+    puts("PASS: GGR matching, exclusions, actions, wildcards, and operation sets");
     return 0;
 }

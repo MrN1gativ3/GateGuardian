@@ -1,6 +1,7 @@
 #include "vmlinux.h"
 #include <bpf/bpf_core_read.h>
 #include <bpf/bpf_helpers.h>
+#include <bpf/bpf_tracing.h>
 #include "../include/events.h"
 
 #define AF_INET_VALUE 2
@@ -28,6 +29,7 @@ struct network_pending {
     __u32 address_family;
     __u32 scope_id;
     __u16 port;
+    __u16 protocol;
     __u8 address[16];
     __u8 emit;
     __u8 capture_errors;
@@ -130,6 +132,58 @@ static __always_inline int read_process_start(__u64 *start)
     return BPF_CORE_READ_INTO(start, leader, start_boottime);
 }
 
+static __always_inline int capture_socket_protocol(__u32 type,
+                                                   struct socket *socket)
+{
+    __u64 key = bpf_get_current_pid_tgid();
+    struct network_pending *pending;
+    struct sock *sk = NULL;
+    __u16 protocol = 0;
+
+    pending = bpf_map_lookup_elem(&pendingNetworkSyscalls, &key);
+    if (!pending || pending->type != type)
+        return -1;
+    if (!socket || BPF_CORE_READ_INTO(&sk, socket, sk) || !sk ||
+        BPF_CORE_READ_INTO(&protocol, sk, sk_protocol)) {
+        pending->capture_errors |= NETWORK_PROTOCOL_ERROR;
+        return -1;
+    }
+    pending->protocol = protocol;
+    pending->capture_errors &= ~NETWORK_PROTOCOL_ERROR;
+    return 0;
+}
+
+/* Syscall tracepoints provide addresses and completed results. These LSM hooks
+ * add the socket protocol while the kernel still has the resolved socket. */
+SEC("lsm/socket_connect")
+int BPF_PROG(network_socket_connect, struct socket *socket,
+             struct sockaddr *address, int address_length, int ret)
+{
+    (void)address;
+    (void)address_length;
+    (void)capture_socket_protocol(NETWORK_CONNECT, socket);
+    return ret;
+}
+
+SEC("lsm/socket_bind")
+int BPF_PROG(network_socket_bind, struct socket *socket,
+             struct sockaddr *address, int address_length, int ret)
+{
+    (void)address;
+    (void)address_length;
+    (void)capture_socket_protocol(NETWORK_BIND, socket);
+    return ret;
+}
+
+SEC("lsm/socket_accept")
+int BPF_PROG(network_socket_accept, struct socket *socket,
+             struct socket *new_socket, int ret)
+{
+    if (capture_socket_protocol(NETWORK_ACCEPT, new_socket))
+        (void)capture_socket_protocol(NETWORK_ACCEPT, socket);
+    return ret;
+}
+
 static __always_inline int finish_network_syscall(struct trace_event_raw_sys_exit *ctx,
                                                   __u32 type)
 {
@@ -159,6 +213,8 @@ static __always_inline int finish_network_syscall(struct trace_event_raw_sys_exi
         bpf_map_delete_elem(&pendingNetworkSyscalls, &key);
         return 0;
     }
+    if (!pending->protocol)
+        pending->capture_errors |= NETWORK_PROTOCOL_ERROR;
     struct network_event *event = bpf_ringbuf_reserve(&networkEventsBuffer, sizeof(*event), 0);
     if (!event) {
         count_network_stat(NETWORK_STAT_BUFFER_FULL);
@@ -183,6 +239,7 @@ static __always_inline int finish_network_syscall(struct trace_event_raw_sys_exi
     event->address_family = pending->address_family;
     event->scope_id = pending->scope_id;
     event->port = pending->port;
+    event->protocol = pending->protocol;
     __builtin_memcpy(event->address, pending->address, sizeof(event->address));
     if (read_process_start(&event->process_start_ns) ||
         bpf_get_current_comm(event->comm, sizeof(event->comm)))

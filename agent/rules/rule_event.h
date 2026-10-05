@@ -67,14 +67,30 @@ struct gg_event_scratch {
     char source_path[4353];
     char destination_path[4353];
     char command_line[PROCESS_ARGS_CAPACITY + GG_EVENT_MAX_ARGUMENTS];
+    char process_user[32];
+    char file_owner[32];
+    char network_address[46];
     struct gg_string_view arguments[GG_EVENT_MAX_ARGUMENTS];
+};
+
+struct gg_process_context {
+    struct gg_string_view name;
+    struct gg_string_view path;
+    struct gg_string_view command_line;
+    struct gg_string_view parent_name;
+    struct gg_string_view parent_path;
 };
 
 struct gg_rule_match {
     const uint8_t *identifier;
     size_t identifier_size;
+    const uint8_t *metadata_id;
+    size_t metadata_id_size;
+    const uint8_t *author;
+    size_t author_size;
     enum gg_severity severity;
     enum gg_confidence confidence;
+    uint8_t actions;
     const struct gg_event_view *event;
     size_t condition_count;
     uint32_t condition_indexes[GG_MATCH_MAX_CONDITIONS];
@@ -92,6 +108,7 @@ struct gg_engine_totals {
     uint64_t unavailable;
     uint64_t evaluation_errors;
     uint64_t sequence_expired;
+    uint64_t sequence_invalidated;
     uint64_t sequence_evicted;
     uint64_t sequence_search_limited;
 };
@@ -123,6 +140,8 @@ int gg_event_from_network(const struct network_event *raw,
                           struct gg_event_scratch *scratch);
 bool gg_event_get(const struct gg_event_view *view, enum gg_field_id field,
                   struct gg_event_value *value);
+void gg_event_apply_process_context(struct gg_event_view *view,
+                                    const struct gg_process_context *context);
 
 int gg_engine_init(struct gg_engine *engine, const struct gg_rule_image *image);
 int gg_engine_observe(struct gg_engine *engine,

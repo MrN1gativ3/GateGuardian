@@ -1,0 +1,10 @@
+version 1;
+
+rule SHELL_PROFILE_CHANGE {
+    Metadata { id "GGR-EXAMPLE-FILE-0001"; author "Example"; severity medium; confidence medium; mitre ["T1546.004"]; }
+    Match file {
+        file.name = [".bashrc", ".profile", ".zshrc"];
+        operation = ["create", "write", "rename"];
+    }
+    Action { alert; }
+}

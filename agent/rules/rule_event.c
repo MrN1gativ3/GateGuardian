@@ -4,8 +4,10 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <limits.h>
+#include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/ptrace.h>
 #include <sys/socket.h>
 
 static struct gg_string_view text_view(const char *text, size_t capacity,
@@ -46,6 +48,16 @@ static void set_boolean(struct gg_event_view *view, enum gg_field_id field,
     view->values[field] = (struct gg_event_value){
         .type = GG_VALUE_BOOL, .available = true, .boolean = value,
     };
+}
+
+static void set_uid_string(struct gg_event_view *view, enum gg_field_id field,
+                           char *buffer, size_t capacity, uint32_t uid)
+{
+    int written = snprintf(buffer, capacity, "%u", uid);
+    if (written > 0 && (size_t)written < capacity)
+        set_string(view, field, (struct gg_string_view){
+            (const uint8_t *)buffer, (size_t)written,
+        });
 }
 
 static void set_object(struct gg_event_view *view, enum gg_field_id field,
@@ -156,8 +168,9 @@ static void set_common(struct gg_event_view *view,
         set_string(view, GG_FIELD_PROCESS_NAME,
                    (struct gg_string_view){(const uint8_t *)process_name,
                                            process_name_size});
-    set_object(view, GG_FIELD_ACTOR, GG_VALUE_PROCESS_OBJECT,
-               event->tgid, event->process_start_ns);
+    if (event->timestamp)
+        set_object(view, GG_FIELD_ACTOR, GG_VALUE_PROCESS_OBJECT,
+                   event->tgid, event->process_start_ns);
 }
 
 bool gg_event_get(const struct gg_event_view *view, enum gg_field_id field,
@@ -168,6 +181,26 @@ bool gg_event_get(const struct gg_event_view *view, enum gg_field_id field,
         return false;
     *value = view->values[field];
     return true;
+}
+
+void gg_event_apply_process_context(struct gg_event_view *view,
+                                    const struct gg_process_context *context)
+{
+    if (!view || !context)
+        return;
+    if (context->name.size)
+        set_string(view, GG_FIELD_PROCESS_NAME, context->name);
+    if (context->path.size)
+        set_path(view, GG_FIELD_PROCESS_PATH, context->path);
+    if (context->command_line.size)
+        set_string(view, GG_FIELD_PROCESS_COMMAND_LINE,
+                   context->command_line);
+    if (context->parent_name.size)
+        set_string(view, GG_FIELD_PROCESS_PARENT_NAME,
+                   context->parent_name);
+    if (context->parent_path.size)
+        set_path(view, GG_FIELD_PROCESS_PARENT_PATH,
+                 context->parent_path);
 }
 
 int gg_event_from_file(const struct file_event *raw,
@@ -197,6 +230,10 @@ int gg_event_from_file(const struct file_event *raw,
     if (!path_ok || !new_path_ok || !name_ok || !new_name_ok || !comm_ok)
         return -EINVAL;
     set_common(view, &normalized, operation, (const char *)comm.data, comm.size);
+    set_uid_string(view, GG_FIELD_PROCESS_USER_NAME, scratch->process_user,
+                   sizeof(scratch->process_user), raw->uid);
+    if (raw->capture_errors & FILE_METADATA_ERROR)
+        view->values[GG_FIELD_ACTOR].available = false;
 
     switch (raw->type) {
     case FILE_CREATE: case FILE_DELETE: case DIR_CREATE: case DIR_DELETE:
@@ -267,9 +304,15 @@ int gg_event_from_file(const struct file_event *raw,
         set_integer(view, GG_FIELD_FILE_OPEN_FLAGS, raw->flags);
     if (raw->type == FILE_RENAME)
         set_integer(view, GG_FIELD_FILE_RENAME_FLAGS, raw->rename_flags);
-    if (raw->type == FILE_CREATE || raw->type == DIR_CREATE ||
-        raw->type == FILE_CHMOD)
+    if (!(raw->capture_errors & FILE_METADATA_ERROR)) {
         set_integer(view, GG_FIELD_FILE_MODE, raw->mode);
+        set_boolean(view, GG_FIELD_FILE_EXECUTABLE, (raw->mode & 0111) != 0);
+        set_boolean(view, GG_FIELD_FILE_ALLOWED, raw->lsm_ret == 0);
+        if (raw->owner_valid)
+            set_uid_string(view, GG_FIELD_FILE_OWNER_NAME,
+                           scratch->file_owner, sizeof(scratch->file_owner),
+                           raw->owner_uid);
+    }
     if (raw->type == FILE_CHOWN) {
         if (raw->new_uid != UINT32_MAX)
             set_integer(view, GG_FIELD_FILE_OWNER_UID, raw->new_uid);
@@ -356,6 +399,10 @@ int gg_event_from_process(const struct process_event *raw,
     if (!comm_ok || !parent_ok || !filename_ok || !executable_ok)
         return -EINVAL;
     set_common(view, &normalized, operation, (const char *)comm.data, comm.size);
+    set_uid_string(view, GG_FIELD_PROCESS_USER_NAME, scratch->process_user,
+                   sizeof(scratch->process_user), raw->uid);
+    if (raw->capture_errors & PROCESS_METADATA_ERROR)
+        view->values[GG_FIELD_ACTOR].available = false;
     set_integer(view, GG_FIELD_PROCESS_UID, raw->uid);
     set_integer(view, GG_FIELD_PROCESS_GID, raw->gid);
     set_integer(view, GG_FIELD_PROCESS_EUID, raw->euid);
@@ -365,16 +412,26 @@ int gg_event_from_process(const struct process_event *raw,
                    raw->ppid, raw->parent_start_ns);
         if (parent_comm.size)
             set_string(view, GG_FIELD_PARENT_NAME, parent_comm);
+        if (parent_comm.size)
+            set_string(view, GG_FIELD_PROCESS_PARENT_NAME, parent_comm);
     }
     if (raw->type == PROCESS_EXEC || raw->type == PROCESS_EXEC_BLOCKED) {
         if (!(raw->capture_errors & PROCESS_FILENAME_ERROR) && filename.size)
             set_path(view, GG_FIELD_PROCESS_EXECUTABLE_PATH, filename);
+        if (!(raw->capture_errors & PROCESS_FILENAME_ERROR) && filename.size)
+            set_path(view, GG_FIELD_PROCESS_PATH, filename);
         if (!(raw->capture_errors & PROCESS_EXECUTABLE_ERROR)) {
             if (executable_name.size)
                 set_string(view, GG_FIELD_PROCESS_EXECUTABLE_NAME,
                            executable_name);
+            if (executable_name.size)
+                set_string(view, GG_FIELD_PROCESS_NAME, executable_name);
             set_object(view, GG_FIELD_EXECUTABLE, GG_VALUE_FILE_OBJECT,
                        raw->executable_dev, raw->executable_inode);
+            set_boolean(view, GG_FIELD_PROCESS_EXECUTABLE_MEMORY_BACKED,
+                        (raw->exec_flags & PROCESS_EXEC_MEMORY_FS) != 0);
+            set_boolean(view, GG_FIELD_PROCESS_EXECUTABLE_UNLINKED,
+                        (raw->exec_flags & PROCESS_EXEC_UNLINKED) != 0);
         }
         if (raw->type == PROCESS_EXEC &&
             set_arguments(raw, view, scratch) != 0)
@@ -382,6 +439,20 @@ int gg_event_from_process(const struct process_event *raw,
         if (raw->type == PROCESS_EXEC_BLOCKED)
             set_boolean(view, GG_FIELD_PROCESS_ARGUMENTS_TRUNCATED,
                         (raw->exec_flags & PROCESS_EXEC_ARGS_TRUNCATED) != 0);
+    }
+    if ((raw->type == PROCESS_PTRACE || raw->type == PROCESS_VM_WRITE) &&
+        !(raw->capture_errors & PROCESS_METADATA_ERROR)) {
+        bool writes = raw->target_pid_valid && raw->target_pid_arg > 0;
+
+        if (raw->type == PROCESS_VM_WRITE)
+            writes = writes && raw->syscall_ret > 0;
+        else
+            writes = writes && raw->syscall_ret >= 0 &&
+                (raw->ptrace_request == PTRACE_POKETEXT ||
+                 raw->ptrace_request == PTRACE_POKEDATA ||
+                 raw->ptrace_request == PTRACE_POKEUSER ||
+                 raw->ptrace_request == PTRACE_SETREGSET);
+        set_boolean(view, GG_FIELD_PROCESS_ACCESS_WRITE, writes);
     }
     return 0;
 }
@@ -406,6 +477,10 @@ int gg_event_from_memory(const struct process_memory_event *raw,
     if (!comm_ok)
         return -EINVAL;
     set_common(view, &normalized, operation, (const char *)comm.data, comm.size);
+    set_uid_string(view, GG_FIELD_PROCESS_USER_NAME, scratch->process_user,
+                   sizeof(scratch->process_user), raw->uid);
+    if (raw->capture_errors)
+        view->values[GG_FIELD_ACTOR].available = false;
     /* Only mmap reveals backing type. Treat it as unavailable for protection
      * changes instead of turning missing telemetry into a false value. */
     if (raw->type == PROCESS_MMAP)
@@ -450,6 +525,10 @@ int gg_event_from_network(const struct network_event *raw,
     if (!comm_ok)
         return -EINVAL;
     set_common(view, &normalized, operation, (const char *)comm.data, comm.size);
+    set_uid_string(view, GG_FIELD_PROCESS_USER_NAME, scratch->process_user,
+                   sizeof(scratch->process_user), raw->uid);
+    if (raw->capture_errors & NETWORK_METADATA_ERROR)
+        view->values[GG_FIELD_ACTOR].available = false;
     if (raw->capture_errors & NETWORK_ADDRESS_ERROR)
         return 0;
     if (raw->address_family == AF_INET) {
@@ -471,6 +550,10 @@ int gg_event_from_network(const struct network_event *raw,
     } else {
         return 0;
     }
+    if (!inet_ntop(raw->address_family, raw->address,
+                   scratch->network_address,
+                   sizeof(scratch->network_address)))
+        return -EINVAL;
     set_string(view, GG_FIELD_NETWORK_FAMILY,
                (struct gg_string_view){(const uint8_t *)family, family_size});
     view->values[GG_FIELD_NETWORK_ADDRESS] = (struct gg_event_value){
@@ -482,5 +565,29 @@ int gg_event_from_network(const struct network_event *raw,
     set_integer(view, GG_FIELD_NETWORK_PORT, ntohs(raw->port));
     set_boolean(view, GG_FIELD_NETWORK_LOOPBACK, loopback);
     set_boolean(view, GG_FIELD_NETWORK_PRIVATE, private);
+    if (!(raw->capture_errors & NETWORK_PROTOCOL_ERROR)) {
+        if (raw->protocol == IPPROTO_TCP)
+            set_string(view, GG_FIELD_NETWORK_PROTOCOL,
+                       (struct gg_string_view){(const uint8_t *)"tcp", 3});
+        else if (raw->protocol == IPPROTO_UDP)
+            set_string(view, GG_FIELD_NETWORK_PROTOCOL,
+                       (struct gg_string_view){(const uint8_t *)"udp", 3});
+    }
+    if (raw->type == NETWORK_CONNECT) {
+        set_string(view, GG_FIELD_NETWORK_DESTINATION_IP,
+                   (struct gg_string_view){
+                       (const uint8_t *)scratch->network_address,
+                       strlen(scratch->network_address),
+                   });
+        set_integer(view, GG_FIELD_NETWORK_DESTINATION_PORT,
+                    ntohs(raw->port));
+    } else {
+        set_string(view, GG_FIELD_NETWORK_SOURCE_IP,
+                   (struct gg_string_view){
+                       (const uint8_t *)scratch->network_address,
+                       strlen(scratch->network_address),
+                   });
+        set_integer(view, GG_FIELD_NETWORK_SOURCE_PORT, ntohs(raw->port));
+    }
     return 0;
 }

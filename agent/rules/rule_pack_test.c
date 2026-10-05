@@ -14,10 +14,10 @@
 #include <unistd.h>
 
 static const uint8_t source[] =
-    "version 1; rule pack_test { author \"GateGuardian\";"
-    " created \"2026-10-05\"; modified \"2026-10-05\";"
-    " severity high; confidence high;"
-    " match process where operation == \"exec\"; }";
+    "version 1; rule PACK_TEST {"
+    " Metadata { id \"GGR-TEST-0001\"; author \"GateGuardian\";"
+    " severity high; confidence high; mitre []; }"
+    " Match process { operation = \"exec\"; } Action { alert; } }";
 
 static void make_keys(uint8_t public_key[GG_PUBLIC_KEY_SIZE],
                       uint8_t secret_key[GG_SECRET_KEY_SIZE])

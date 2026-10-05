@@ -394,6 +394,8 @@ void enrichment_observe_process(struct enrichment_cache *cache,
                 memcpy(identity->executable, parent->executable, sizeof(identity->executable));
                 memcpy(identity->executable_name, parent->executable_name,
                        sizeof(identity->executable_name));
+                memcpy(identity->command_line, parent->command_line,
+                       sizeof(identity->command_line));
             }
         }
     }
@@ -419,6 +421,25 @@ void enrichment_observe_process(struct enrichment_cache *cache,
                    event->filename, sizeof(event->filename));
         copy_field(cache, identity->executable_name, sizeof(identity->executable_name),
                    event->executable_name, sizeof(event->executable_name));
+        size_t input = 0, output = 0, argument = 0;
+        while (input < event->args_size && argument < event->argc &&
+               output + 1 < sizeof(identity->command_line)) {
+            const char *start = event->args + input;
+            size_t remaining = event->args_size - input;
+            const char *end = memchr(start, '\0', remaining);
+            size_t length = end ? (size_t)(end - start) : remaining;
+            if (argument)
+                identity->command_line[output++] = ' ';
+            if (length > sizeof(identity->command_line) - output - 1)
+                length = sizeof(identity->command_line) - output - 1;
+            memcpy(identity->command_line + output, start, length);
+            output += length;
+            input += end ? (size_t)(end - start) + 1 : remaining;
+            argument++;
+            if (!end)
+                break;
+        }
+        identity->command_line[output] = '\0';
     }
     cache->updates++;
 }
@@ -447,13 +468,13 @@ const struct process_identity *enrichment_lookup(struct enrichment_cache *cache,
     return identity;
 }
 
-void print_enrichment(struct enrichment_cache *cache,
-                      const struct normalized_event *event)
+const struct process_identity *print_enrichment(
+    struct enrichment_cache *cache, const struct normalized_event *event)
 {
     const struct process_identity *identity = enrichment_lookup(cache, event);
     printf(" ENRICHED=[%u]", identity != NULL);
     if (!identity)
-        return;
+        return NULL;
     printf(" ENRICHMENT_SOURCE=[%s]",
            identity->source == ENRICHMENT_SOURCE_PROC ? "proc" : "event");
     print_text_field("PROCESS_COMM", identity->comm, sizeof(identity->comm));
@@ -465,4 +486,42 @@ void print_enrichment(struct enrichment_cache *cache,
            "PARENT_TGID=[%u] PARENT_START_NS=[%" PRIu64 "]",
            identity->executable_inode, identity->executable_dev, identity->exec_flags,
            identity->capture_errors, identity->parent_tgid, identity->parent_start_ns);
+    return identity;
+}
+
+void enrichment_rule_context(struct enrichment_cache *cache,
+                             const struct process_identity *identity,
+                             struct gg_process_context *context)
+{
+    const struct process_identity *parent;
+
+    memset(context, 0, sizeof(*context));
+    if (!identity)
+        return;
+    context->name = (struct gg_string_view){
+        (const uint8_t *)identity->executable_name,
+        strnlen(identity->executable_name, sizeof(identity->executable_name)),
+    };
+    context->path = (struct gg_string_view){
+        (const uint8_t *)identity->executable,
+        strnlen(identity->executable, sizeof(identity->executable)),
+    };
+    context->command_line = (struct gg_string_view){
+        (const uint8_t *)identity->command_line,
+        strnlen(identity->command_line, sizeof(identity->command_line)),
+    };
+    if (!cache || !identity->parent_tgid || !identity->parent_start_ns)
+        return;
+    parent = find_identity(cache, identity->parent_tgid,
+                           identity->parent_start_ns);
+    if (!parent)
+        return;
+    context->parent_name = (struct gg_string_view){
+        (const uint8_t *)parent->executable_name,
+        strnlen(parent->executable_name, sizeof(parent->executable_name)),
+    };
+    context->parent_path = (struct gg_string_view){
+        (const uint8_t *)parent->executable,
+        strnlen(parent->executable, sizeof(parent->executable)),
+    };
 }

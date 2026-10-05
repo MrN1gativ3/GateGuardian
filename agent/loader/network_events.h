@@ -3,11 +3,11 @@
 
 #include <stddef.h>
 
-struct detector;
+struct gg_rule_runtime;
 struct enrichment_cache;
 
 struct network_event_context {
-    struct detector *detector;
+    struct gg_rule_runtime *rules;
     struct enrichment_cache *enrichment;
 };
 

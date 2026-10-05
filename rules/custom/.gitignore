@@ -1,0 +1,4 @@
+*.ggr
+*.ggp
+!.gitignore
+!README.md

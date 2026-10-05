@@ -148,8 +148,12 @@ static __always_inline void capture_file_identity(struct process_event *event,
         return;
     }
 
+    /* s_dev is a 32-bit dev_t. Reading it directly into the 64-bit event field
+     * also copies the adjacent s_blocksize_bits byte on this kernel. */
+    dev_t device = 0;
     int errors = BPF_CORE_READ_INTO(&event->executable_inode, inode, i_ino);
-    errors |= BPF_CORE_READ_INTO(&event->executable_dev, super, s_dev);
+    errors |= BPF_CORE_READ_INTO(&device, super, s_dev);
+    event->executable_dev = device;
     errors |= BPF_CORE_READ_INTO(&event->executable_fs_magic, super, s_magic);
     errors |= BPF_CORE_READ_INTO(&event->executable_nlink, inode, i_nlink);
     if (errors) {

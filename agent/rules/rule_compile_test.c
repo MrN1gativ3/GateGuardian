@@ -2,204 +2,124 @@
 #include "rules_internal.h"
 
 #include <assert.h>
-#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 
-static const char *const prefix =
-    "version 1; rule test { author \"GateGuardian\";"
-    " created \"2026-10-05\"; modified \"2026-10-05\";"
-    " severity high; confidence high; ";
+static const char *const metadata =
+    "Metadata { id \"GGR-TEST-0001\"; author \"GateGuardian\";"
+    " severity high; confidence high; mitre [\"T1059.004\"]; }";
 
-static void source_for(char *buffer, size_t capacity, const char *body)
+static struct gg_rule_image *compile_source(const char *source,
+                                             bool expected)
 {
-    int written = snprintf(buffer, capacity, "%s%s }", prefix, body);
-    assert(written > 0 && (size_t)written < capacity);
-}
-
-static struct gg_rule_image *compile_ok(const char *body,
-                                        struct gg_diagnostics *diagnostics)
-{
-    char source[16384];
     struct gg_syntax_pack *syntax = NULL;
     struct gg_rule_image *image = NULL;
-    source_for(source, sizeof(source), body);
-    assert(gg_rules_parse("test.ggr", (const uint8_t *)source,
-                          strlen(source), &syntax, diagnostics) == 0);
-    assert(gg_rules_compile(syntax, &image, diagnostics) == 0);
-    assert(image != NULL);
+    struct gg_diagnostics diagnostics = {0};
+    int result = gg_rules_parse("test.ggr", (const uint8_t *)source,
+                                strlen(source), &syntax, &diagnostics);
+    assert(result == 0);
+    result = gg_rules_compile(syntax, &image, &diagnostics);
+    if (expected && result)
+        fprintf(stderr, "compile error at %u:%u: %s\n",
+                diagnostics.items[0].location.line,
+                diagnostics.items[0].location.column,
+                diagnostics.items[0].message);
+    assert((result == 0) == expected);
+    assert((image != NULL) == expected);
+    if (!expected)
+        assert(gg_diagnostics_have_errors(&diagnostics));
     gg_syntax_pack_free(syntax);
     return image;
 }
 
-static void assert_image_offsets(const struct gg_rule_image *image)
+static void compile_body_bad(const char *body)
 {
-    const struct gg_compiled_rule *rules;
-    const struct gg_compiled_step *steps;
-
-    assert(image->total_size >= sizeof(*image));
-    assert(image->rules_offset < image->total_size);
-    assert(image->steps_offset < image->total_size);
-    assert(image->nodes_offset < image->total_size);
-    assert(image->strings_offset <= image->total_size);
-    assert(image->strings_size <= image->total_size - image->strings_offset);
-    rules = (const void *)((const uint8_t *)image + image->rules_offset);
-    steps = (const void *)((const uint8_t *)image + image->steps_offset);
-    assert(rules[0].identifier_offset >= image->strings_offset);
-    assert(rules[0].identifier_offset + rules[0].identifier_size <=
-           image->total_size);
-    assert(steps[rules[0].first_step].root_node < image->node_count);
+    char source[8192];
+    int written = snprintf(source, sizeof(source),
+        "version 1; rule TEST { %s %s Action { alert; } }", metadata, body);
+    assert(written > 0 && (size_t)written < sizeof(source));
+    gg_rule_image_free(compile_source(source, false));
 }
 
-static void compile_bad(const char *body)
+static void test_compiles_complete_rule(void)
 {
     char source[16384];
-    struct gg_diagnostics diagnostics = {0};
-    struct gg_syntax_pack *syntax = NULL;
-    struct gg_rule_image *image = (void *)1;
-    source_for(source, sizeof(source), body);
-    assert(gg_rules_parse("bad.ggr", (const uint8_t *)source,
-                          strlen(source), &syntax, &diagnostics) == 0);
-    assert(gg_rules_compile(syntax, &image, &diagnostics) != 0);
-    assert(image == NULL);
-    assert(gg_diagnostics_have_errors(&diagnostics));
-    gg_syntax_pack_free(syntax);
-}
-
-static void test_supported_fields_and_capabilities(void)
-{
-    struct gg_diagnostics diagnostics = {0};
-    struct gg_rule_image *image = compile_ok(
-        "sequence within 30s {"
-        " changed: file where operation in [\"create\", \"write\", \"rename\"]"
-        "  and file.directory == \"/tmp\" and file.name matches \"*.bin\""
-        "  and file.full_path under \"/tmp\" and file.mode >= 0;"
-        " executed: process where operation == \"exec\""
-        "  and executable == $changed.file"
-        "  and process.executable.name == \"payload.bin\""
-        "  and process.command_line contains \"--run\""
-        "  and not process.arguments_truncated"
-        "  and parent.name != \"systemd\" and memory.execute;"
-        " connected: network where operation == \"connect\""
-        "  and actor == $executed.actor"
-        "  and event.outcome in [\"success\", \"pending\"]"
-        "  and network.family == \"ipv4\""
-        "  and network.address in cidr\"10.0.0.0/8\""
-        "  and network.port in [443, 8443] and not network.loopback; }",
-        &diagnostics);
-    assert(gg_rule_image_rule_count(image) == 1);
-    assert((gg_rule_image_capabilities(image) & GG_CAP_FILE) != 0);
-    assert((gg_rule_image_capabilities(image) & GG_CAP_PROCESS) != 0);
-    assert((gg_rule_image_capabilities(image) & GG_CAP_NETWORK) != 0);
-    assert((gg_rule_image_capabilities(image) & GG_CAP_PARENT) != 0);
-    assert((gg_rule_image_capabilities(image) & GG_CAP_COMMAND_LINE) != 0);
-    assert((gg_rule_image_capabilities(image) & GG_CAP_MEMORY) != 0);
-    assert(!gg_diagnostics_have_errors(&diagnostics));
-    assert_image_offsets(image);
-    gg_rule_image_free(image);
-
-    memset(&diagnostics, 0, sizeof(diagnostics));
-    image = compile_ok(
-        "match network where operation == \"connect\""
-        " and event.outcome == \"success\""
-        " and network.address in [cidr\"10.0.0.0/8\", cidr\"192.168.0.0/16\"];",
-        &diagnostics);
+    const struct gg_compiled_rule *rules;
+    const struct gg_compiled_step *steps;
+    struct gg_rule_image *image;
+    int written = snprintf(source, sizeof(source),
+        "version 1; rule COMPLETE { %s"
+        " Match file { file.name = \"*.sh\"; file.path = \"/tmp/*\";"
+        " file.owner = \"root\"; file.executable = true;"
+        " process.name = [\"bash\", \"sh\"];"
+        " process.path = \"/usr/bin/*\"; process.command_line = \"*curl*\";"
+        " process.user = \"root\"; operation = [\"create\" && \"write\"]; }"
+        " Exclude file { process.name = \"dnf\"; }"
+        " Next process { process.parent_name = \"systemd\";"
+        " process.parent_path = \"/usr/lib/systemd/systemd\";"
+        " process.name = \"bash\"; process.path = \"/tmp/*\";"
+        " process.command_line = \"*payload*\"; process.user = \"root\";"
+        " operation = \"exec\"; }"
+        " Next network { network.protocol = \"tcp\";"
+        " network.destination_ip = \"10.10.10.*\";"
+        " network.destination_port = [443, 8080]; operation = \"connect\"; }"
+        " Action { alert; block; } }", metadata);
+    assert(written > 0 && (size_t)written < sizeof(source));
+    image = compile_source(source, true);
+    assert(image->rule_count == 1 && image->step_count == 3);
+    assert(image->strings_size > 0 && image->node_count > 0);
+    rules = (const void *)((const uint8_t *)image + image->rules_offset);
+    steps = (const void *)((const uint8_t *)image + image->steps_offset);
+    assert(rules[0].actions == (GG_ACTION_ALERT | GG_ACTION_BLOCK));
+    assert(rules[0].metadata_id_size == strlen("GGR-TEST-0001"));
+    assert(rules[0].window_ns == GG_INTERNAL_CORRELATION_WINDOW_NS);
+    assert(steps[0].operation_all_mask != 0);
     gg_rule_image_free(image);
 }
 
-static void test_source_types_and_unstable_fields(void)
+static void test_field_and_value_validation(void)
 {
-    compile_bad("match network where file.name == \"x\";");
-    compile_bad("match file where network.port == 443;");
-    compile_bad("match process where process.pid == 1;");
-    compile_bad("match file where file.inode == 1;");
-    compile_bad("match network where network.socket_fd == 3;");
-    compile_bad("match process where memory.address == 4096;");
-    compile_bad("match process where process.name == 7;");
-    compile_bad("match process where process.name under \"/bin\";");
-    compile_bad("match process where process.name matches \"/**/bash\";");
-    compile_bad("match network where network.address == \"127.0.0.1\";");
-    compile_bad("match network where network.port in cidr\"10.0.0.0/8\";");
-    compile_bad("match process where not process.name;");
-    compile_bad("match process where [\"a\"] == [\"a\"];");
+    compile_body_bad("Match process { process.pid = 1; operation = \"exec\"; }");
+    compile_body_bad("Match file { network.destination_port = 443; operation = \"write\"; }");
+    compile_body_bad("Match network { network.destination_port = \"*.com\"; operation = \"connect\"; }");
+    compile_body_bad("Match file { file.owner = 443; operation = \"write\"; }");
+    compile_body_bad("Match file { file.owner = \"Bad!\"; operation = \"write\"; }");
+    compile_body_bad("Match file { file.name = [\"a\" && \"b\"]; operation = \"write\"; }");
+    compile_body_bad("Match process { process.name = \"bash\"; process.name = \"sh\"; operation = \"exec\"; }");
+    compile_body_bad("Match process { process.name = [\"bash\", 7]; operation = \"exec\"; }");
+    compile_body_bad("Match network { network.destination_port = 70000; operation = \"connect\"; }");
+    compile_body_bad("Match network { network.destination_ip = \"999.1.1.1\"; operation = \"connect\"; }");
+    compile_body_bad("Match network { network.destination_ip = \"999.*.*.*\"; operation = \"connect\"; }");
+    compile_body_bad("Match network { network.destination_ip = \"10.10.*\"; operation = \"connect\"; }");
+    compile_body_bad("Match process { operation = \"launch\"; }");
 }
 
-static void test_sequence_relationships(void)
+static void test_metadata_and_pack_validation(void)
 {
-    struct gg_diagnostics diagnostics = {0};
-    struct gg_rule_image *image = compile_ok(
-        "sequence within 5s {"
-        " first: process where operation == \"exec\";"
-        " second: process where actor == $first.actor and target == $first.parent; }",
-        &diagnostics);
-    gg_rule_image_free(image);
-    compile_bad("sequence within 5s { first: process where actor == $later.actor; later: process where actor == $first.actor; }");
-    compile_bad("sequence within 5s { first: file where operation == \"write\"; second: process where actor == $first.file; }");
-    compile_bad("sequence within 5s { first: process where operation == \"exec\"; second: network where network.port == 443; }");
-    compile_bad("sequence within 5s { first: process where operation == \"exec\"; second: network where actor == $first.actor or network.port == 443; }");
-    compile_bad("sequence within 5s { first: network where operation == \"connect\"; second: network where actor == $first.actor and network.port == $first.network.port; }");
-}
+    static const char duplicate_ids[] =
+        "version 1;"
+        " rule A { Metadata { id \"GGR-X-0001\"; author \"A\"; severity low; confidence low; mitre []; } Match process { operation = \"exec\"; } Action { alert; } }"
+        " rule B { Metadata { id \"GGR-X-0001\"; author \"B\"; severity low; confidence low; mitre []; } Match process { operation = \"fork\"; } Action { alert; } }";
+    gg_rule_image_free(compile_source(duplicate_ids, false));
 
-static void test_metadata_and_wildcards(void)
-{
-    static const char source[] =
-        "version 1; rule dates { author \"A\"; created \"2026-10-06\";"
-        " modified \"2026-10-05\"; severity low; confidence low;"
-        " match process where operation == \"exec\"; }";
-    struct gg_syntax_pack *syntax = NULL;
-    struct gg_rule_image *image = (void *)1;
-    struct gg_diagnostics diagnostics = {0};
-    assert(gg_rules_parse("dates.ggr", (const uint8_t *)source,
-                          strlen(source), &syntax, &diagnostics) == 0);
-    assert(gg_rules_compile(syntax, &image, &diagnostics) != 0);
-    assert(image == NULL);
-    gg_syntax_pack_free(syntax);
-    compile_bad("match file where file.name matches \"*****************x\";");
-    compile_bad("match process where process.command_line matches \"a**b\";");
-}
+    static const char bad_id[] =
+        "version 1; rule A { Metadata { id \"bad\"; author \"A\"; severity low; confidence low; mitre []; } Match process { operation = \"exec\"; } Action { alert; } }";
+    gg_rule_image_free(compile_source(bad_id, false));
 
-static void test_metadata_requires_utf8(void)
-{
-    static const uint8_t source[] =
-        "version 1; rule utf8 { author \"\xff\"; created \"2026-10-05\";"
-        " modified \"2026-10-05\"; severity low; confidence low;"
-        " match process where operation == \"exec\"; }";
-    struct gg_syntax_pack *syntax = NULL;
-    struct gg_rule_image *image = (void *)1;
-    struct gg_diagnostics diagnostics = {0};
+    static const char bad_segmented_id[] =
+        "version 1; rule A { Metadata { id \"GGR-X--0001\"; author \"A\"; severity low; confidence low; mitre []; } Match process { operation = \"exec\"; } Action { alert; } }";
+    gg_rule_image_free(compile_source(bad_segmented_id, false));
 
-    assert(gg_rules_parse("utf8.ggr", source, sizeof(source) - 1,
-                          &syntax, &diagnostics) == 0);
-    assert(gg_rules_compile(syntax, &image, &diagnostics) != 0);
-    assert(image == NULL);
-    assert(gg_diagnostics_have_errors(&diagnostics));
-    gg_syntax_pack_free(syntax);
-}
-
-static void test_quality_warnings(void)
-{
-    struct gg_diagnostics diagnostics = {0};
-    struct gg_rule_image *image = compile_ok(
-        "match network where operation == \"connect\" and process.name == \"curl\";",
-        &diagnostics);
-    assert(gg_diagnostics_warning_count(&diagnostics) >= 2);
-    assert(!gg_diagnostics_have_errors(&diagnostics));
-    gg_rule_image_free(image);
-    memset(&diagnostics, 0, sizeof(diagnostics));
-    image = compile_ok("match process where operation == \"exec\" and process.command_line contains \"curl\";",
-                       &diagnostics);
-    assert(gg_diagnostics_warning_count(&diagnostics) >= 2);
-    gg_rule_image_free(image);
+    static const char bad_mitre[] =
+        "version 1; rule A { Metadata { id \"GGR-X-0001\"; author \"A\"; severity low; confidence low; mitre [\"TA0043\"]; } Match process { operation = \"exec\"; } Action { alert; } }";
+    gg_rule_image_free(compile_source(bad_mitre, false));
 }
 
 int main(void)
 {
-    test_supported_fields_and_capabilities();
-    test_source_types_and_unstable_fields();
-    test_sequence_relationships();
-    test_metadata_and_wildcards();
-    test_metadata_requires_utf8();
-    test_quality_warnings();
-    puts("PASS: rule schema, types, sequences, capabilities, and linting");
+    test_compiles_complete_rule();
+    test_field_and_value_validation();
+    test_metadata_and_pack_validation();
+    puts("PASS: GGR V1 schema, metadata, operations, actions, and validation");
     return 0;
 }

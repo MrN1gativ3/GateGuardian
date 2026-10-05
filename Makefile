@@ -10,6 +10,8 @@ BPF_DIR    := agent/bpf
 LOADER_DIR := agent/loader
 INC_DIR    := agent/include
 RULES_DIR  := agent/rules
+RULE_SOURCE := $(if $(wildcard rules/custom/active.ggr),rules/custom/active.ggr,rules/default.ggr)
+EMBEDDED_RULES := $(RULES_DIR)/embedded_rules.c
 
 ifeq ($(SANITIZE),1)
 TEST_CFLAGS := -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer
@@ -25,8 +27,12 @@ VMLINUX_HDR := $(BPF_DIR)/vmlinux.h
 
 BPF_OBJS := $(BPF_DIR)/file.bpf.o $(BPF_DIR)/process.bpf.o $(BPF_DIR)/network.bpf.o
 LOADERS  := $(LOADER_DIR)/loader
+RULE_TOOLS := $(RULES_DIR)/ggrcheck
 
-all: $(BPF_OBJS) $(LOADERS)
+all: $(BPF_OBJS) $(LOADERS) $(RULE_TOOLS)
+
+$(EMBEDDED_RULES): $(RULE_SOURCE) tools/embed_rule_source.py $(RULES_DIR)/embedded_rules.h
+	python3 tools/embed_rule_source.py $(RULE_SOURCE) $@
 
 $(BPF_DIR)/file.bpf.o: $(BPF_DIR)/file.bpf.c $(EVENTS_HDR) $(VMLINUX_HDR)
 	$(CLANG) $(BPF_CFLAGS) \
@@ -43,9 +49,20 @@ $(BPF_DIR)/network.bpf.o: $(BPF_DIR)/network.bpf.c $(EVENTS_HDR) $(VMLINUX_HDR)
 		-I$(BPF_DIR) \
 		-c $< -o $@
 
-$(LOADER_DIR)/loader: $(LOADER_DIR)/loader.c $(EVENTS_HDR) $(LOADER_DIR)/output.h $(LOADER_DIR)/normalize.h $(LOADER_DIR)/alerts.c $(LOADER_DIR)/alerts.h $(LOADER_DIR)/enrichment.c $(LOADER_DIR)/enrichment.h $(LOADER_DIR)/detection.c $(LOADER_DIR)/detection.h $(LOADER_DIR)/file_events.c $(LOADER_DIR)/file_events.h $(LOADER_DIR)/network_events.c $(LOADER_DIR)/network_events.h
+$(LOADER_DIR)/loader: $(LOADER_DIR)/loader.c $(EVENTS_HDR) $(LOADER_DIR)/output.h $(LOADER_DIR)/normalize.h $(LOADER_DIR)/alerts.c $(LOADER_DIR)/alerts.h $(LOADER_DIR)/enrichment.c $(LOADER_DIR)/enrichment.h $(LOADER_DIR)/file_events.c $(LOADER_DIR)/file_events.h $(LOADER_DIR)/network_events.c $(LOADER_DIR)/network_events.h $(RULES_DIR)/rule_runtime.c $(RULES_DIR)/rule_runtime.h $(RULES_DIR)/rule_pack.c $(RULES_DIR)/rule_parse.c $(RULES_DIR)/rule_schema.c $(RULES_DIR)/rule_compile.c $(RULES_DIR)/rule_event.c $(RULES_DIR)/rule_engine.c $(EMBEDDED_RULES) $(RULES_DIR)/embedded_rules.h
 	$(CC) $(USER_CFLAGS) \
-		-o $@ $< $(LOADER_DIR)/alerts.c $(LOADER_DIR)/detection.c $(LOADER_DIR)/enrichment.c $(LOADER_DIR)/file_events.c $(LOADER_DIR)/network_events.c $(LIBS)
+		-I$(RULES_DIR) -o $@ $< $(LOADER_DIR)/alerts.c \
+		$(LOADER_DIR)/enrichment.c $(LOADER_DIR)/file_events.c \
+		$(LOADER_DIR)/network_events.c $(RULES_DIR)/rule_runtime.c \
+		$(RULES_DIR)/rule_pack.c $(RULES_DIR)/rule_parse.c \
+		$(RULES_DIR)/rule_schema.c $(RULES_DIR)/rule_compile.c \
+		$(RULES_DIR)/rule_event.c $(RULES_DIR)/rule_engine.c \
+		$(EMBEDDED_RULES) $(LIBS) -lcrypto
+
+$(RULES_DIR)/ggrcheck: $(RULES_DIR)/ggrcheck.c $(RULES_DIR)/rule_parse.c $(RULES_DIR)/rule_schema.c $(RULES_DIR)/rule_compile.c $(RULES_DIR)/rules.h $(RULES_DIR)/rules_internal.h
+	$(CC) $(USER_CFLAGS) -I$(RULES_DIR) -o $@ \
+		$(RULES_DIR)/ggrcheck.c $(RULES_DIR)/rule_parse.c \
+		$(RULES_DIR)/rule_schema.c $(RULES_DIR)/rule_compile.c
 
 clean:
 	rm -f $(BPF_DIR)/*.o
@@ -55,6 +72,11 @@ clean:
 	rm -f $(RULES_DIR)/rule_engine_test
 	rm -f $(RULES_DIR)/rule_sequence_test
 	rm -f $(RULES_DIR)/rule_pack_test
+	rm -f $(RULES_DIR)/rule_parity_test
+	rm -f $(RULES_DIR)/rule_runtime_test
+	rm -f $(RULE_TOOLS)
+	rm -f $(LOADER_DIR)/alerts_test
+	rm -f $(EMBEDDED_RULES)
 
 rule-parse-test: $(RULES_DIR)/rule_parse_test
 	./$(RULES_DIR)/rule_parse_test
@@ -78,6 +100,39 @@ rule-pack-test: $(RULES_DIR)/rule_pack_test
 	./$(RULES_DIR)/rule_pack_test
 
 rule-tests: rule-pack-test
+
+rule-parity-test: $(RULES_DIR)/rule_parity_test
+	./$(RULES_DIR)/rule_parity_test
+
+rule-tests: rule-parity-test
+
+rule-runtime-test: $(RULES_DIR)/rule_runtime_test
+	./$(RULES_DIR)/rule_runtime_test
+
+rule-tests: rule-runtime-test
+
+alert-test: $(LOADER_DIR)/alerts_test
+	./$(LOADER_DIR)/alerts_test
+
+rule-tests: alert-test
+
+$(LOADER_DIR)/alerts_test: $(LOADER_DIR)/alerts_test.c $(LOADER_DIR)/alerts.c
+	$(CC) $(TEST_CFLAGS) -I$(RULES_DIR) -I$(INC_DIR) -I$(LOADER_DIR) \
+		-o $@ $(LOADER_DIR)/alerts_test.c $(LOADER_DIR)/alerts.c $(TEST_LDFLAGS)
+
+$(RULES_DIR)/rule_runtime_test: $(RULES_DIR)/rule_runtime_test.c
+	$(CC) $(TEST_CFLAGS) -I$(RULES_DIR) -I$(INC_DIR) -I$(LOADER_DIR) \
+		-o $@ $(RULES_DIR)/rule_runtime_test.c $(RULES_DIR)/rule_runtime.c \
+		$(RULES_DIR)/rule_pack.c $(RULES_DIR)/rule_parse.c \
+		$(RULES_DIR)/rule_schema.c $(RULES_DIR)/rule_compile.c \
+		$(RULES_DIR)/rule_event.c $(RULES_DIR)/rule_engine.c \
+		$(TEST_LDFLAGS) -lcrypto
+
+$(RULES_DIR)/rule_parity_test: $(RULES_DIR)/rule_parity_test.c $(RULES_DIR)/rule_event.c $(RULES_DIR)/rule_engine.c
+	$(CC) $(TEST_CFLAGS) -I$(RULES_DIR) -I$(INC_DIR) -I$(LOADER_DIR) \
+		-o $@ $(RULES_DIR)/rule_parity_test.c $(RULES_DIR)/rule_parse.c \
+		$(RULES_DIR)/rule_schema.c $(RULES_DIR)/rule_compile.c \
+		$(RULES_DIR)/rule_event.c $(RULES_DIR)/rule_engine.c $(TEST_LDFLAGS)
 
 $(RULES_DIR)/rule_pack_test: $(RULES_DIR)/rule_pack_test.c
 	$(CC) $(TEST_CFLAGS) -I$(RULES_DIR) -o $@ \
@@ -104,4 +159,5 @@ $(RULES_DIR)/rule_compile_test: $(RULES_DIR)/rule_compile_test.c $(RULES_DIR)/ru
 	$(CC) $(TEST_CFLAGS) -I$(RULES_DIR) -o $@ $(RULES_DIR)/rule_compile_test.c $(RULES_DIR)/rule_parse.c $(RULES_DIR)/rule_schema.c $(RULES_DIR)/rule_compile.c $(TEST_LDFLAGS)
 
 .PHONY: all clean rule-parse-test rule-compile-test rule-engine-test \
-	rule-sequence-test rule-pack-test rule-tests
+	rule-sequence-test rule-pack-test rule-parity-test rule-runtime-test \
+	alert-test rule-tests

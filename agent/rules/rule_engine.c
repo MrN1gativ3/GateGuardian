@@ -1,0 +1,520 @@
+#include "rule_event.h"
+
+#include <errno.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define GG_COOLDOWN_NS (30ULL * 1000000000ULL)
+#define GG_MAX_EVALUATED_STRING 4353u
+
+struct gg_suppression_entry {
+    bool used;
+    uint32_t rule_index;
+    uint64_t object_hash;
+    uint64_t timestamp;
+};
+
+struct evaluation {
+    const struct gg_rule_image *image;
+    const struct gg_compiled_expression *nodes;
+    const struct gg_event_view *event;
+    struct gg_engine *engine;
+    struct gg_rule_match *match;
+};
+
+static const struct gg_compiled_rule *image_rules(const struct gg_rule_image *image)
+{
+    return (const void *)((const uint8_t *)image + image->rules_offset);
+}
+
+static const struct gg_compiled_step *image_steps(const struct gg_rule_image *image)
+{
+    return (const void *)((const uint8_t *)image + image->steps_offset);
+}
+
+static const struct gg_compiled_expression *image_nodes(const struct gg_rule_image *image)
+{
+    return (const void *)((const uint8_t *)image + image->nodes_offset);
+}
+
+static struct gg_event_value unavailable(enum gg_value_type type)
+{
+    return (struct gg_event_value){.type = type};
+}
+
+static struct gg_event_value boolean_value(bool value)
+{
+    return (struct gg_event_value){
+        .type = GG_VALUE_BOOL, .available = true, .boolean = value,
+    };
+}
+
+static bool string_equal(struct gg_string_view left, struct gg_string_view right)
+{
+    return left.size == right.size &&
+           memcmp(left.data, right.data, left.size) == 0;
+}
+
+static bool string_contains(struct gg_string_view text,
+                            struct gg_string_view needle)
+{
+    size_t index;
+    if (!needle.size)
+        return true;
+    if (needle.size > text.size)
+        return false;
+    for (index = 0; index <= text.size - needle.size; index++)
+        if (memcmp(text.data + index, needle.data, needle.size) == 0)
+            return true;
+    return false;
+}
+
+static bool wildcard_match(struct gg_string_view text,
+                           struct gg_string_view pattern)
+{
+    bool previous[GG_MAX_EVALUATED_STRING + 1] = {true};
+    bool current[GG_MAX_EVALUATED_STRING + 1];
+    size_t pattern_index, text_index;
+
+    if (text.size > GG_MAX_EVALUATED_STRING)
+        return false;
+    for (pattern_index = 0; pattern_index < pattern.size; pattern_index++) {
+        uint8_t token = pattern.data[pattern_index];
+        bool crosses_slash = false;
+        memset(current, 0, (text.size + 1) * sizeof(*current));
+        if (token == '\\' && pattern_index + 1 < pattern.size)
+            token = pattern.data[++pattern_index];
+        else if (token == '*') {
+            if (pattern_index + 1 < pattern.size &&
+                pattern.data[pattern_index + 1] == '*') {
+                crosses_slash = true;
+                pattern_index++;
+            }
+            current[0] = previous[0];
+            for (text_index = 1; text_index <= text.size; text_index++)
+                current[text_index] = previous[text_index] ||
+                    (current[text_index - 1] &&
+                     (crosses_slash || text.data[text_index - 1] != '/'));
+            memcpy(previous, current,
+                   (text.size + 1) * sizeof(*previous));
+            continue;
+        }
+        for (text_index = 1; text_index <= text.size; text_index++) {
+            if (token == '?')
+                current[text_index] = previous[text_index - 1] &&
+                                      text.data[text_index - 1] != '/';
+            else
+                current[text_index] = previous[text_index - 1] &&
+                                      text.data[text_index - 1] == token;
+        }
+        memcpy(previous, current, (text.size + 1) * sizeof(*previous));
+    }
+    return previous[text.size];
+}
+
+static bool path_under(struct gg_string_view path, struct gg_string_view parent)
+{
+    if (!parent.size || parent.size > path.size ||
+        memcmp(path.data, parent.data, parent.size) != 0)
+        return false;
+    if (path.size == parent.size || parent.data[parent.size - 1] == '/')
+        return true;
+    return path.data[parent.size] == '/';
+}
+
+static bool object_equal(struct gg_object_key left, struct gg_object_key right)
+{
+    return left.first == right.first && left.second == right.second;
+}
+
+static bool ip_equal(const struct gg_ip_value *left,
+                     const struct gg_ip_value *right)
+{
+    size_t size = left->family == 4 ? 4 : 16;
+    return left->family == right->family &&
+           memcmp(left->bytes, right->bytes, size) == 0;
+}
+
+static bool ip_in_cidr(const struct gg_ip_value *address,
+                       const struct gg_ip_value *network)
+{
+    unsigned full_bytes, remaining_bits;
+    uint8_t mask;
+    if (address->family != network->family)
+        return false;
+    full_bytes = network->prefix / 8;
+    remaining_bits = network->prefix % 8;
+    if (full_bytes && memcmp(address->bytes, network->bytes, full_bytes) != 0)
+        return false;
+    if (!remaining_bits)
+        return true;
+    mask = (uint8_t)(0xffu << (8 - remaining_bits));
+    return (address->bytes[full_bytes] & mask) ==
+           (network->bytes[full_bytes] & mask);
+}
+
+static bool range_overlaps(struct gg_memory_range left,
+                           struct gg_memory_range right)
+{
+    uint64_t left_end = left.start > UINT64_MAX - left.length ?
+                        UINT64_MAX : left.start + left.length;
+    uint64_t right_end = right.start > UINT64_MAX - right.length ?
+                         UINT64_MAX : right.start + right.length;
+    return left.start < right_end && right.start < left_end;
+}
+
+static struct gg_event_value evaluate(struct evaluation *evaluation,
+                                      uint32_t node_index);
+
+static struct gg_event_value literal_value(
+    const struct evaluation *evaluation,
+    const struct gg_compiled_expression *node)
+{
+    struct gg_event_value value = {.type = node->type, .available = true};
+    if (node->type == GG_VALUE_STRING || node->type == GG_VALUE_PATH) {
+        value.string = (struct gg_string_view){
+            (const uint8_t *)evaluation->image + node->value_offset,
+            node->value_size,
+        };
+    } else if (node->type == GG_VALUE_INTEGER) {
+        value.integer = node->integer;
+    } else if (node->type == GG_VALUE_BOOL) {
+        value.boolean = node->integer != 0;
+    } else if (node->type == GG_VALUE_IP || node->type == GG_VALUE_CIDR) {
+        memcpy(value.ip.bytes, node->ip, sizeof(value.ip.bytes));
+        value.ip.family = node->ip_family;
+        value.ip.prefix = node->ip_prefix;
+    }
+    return value;
+}
+
+static void add_evidence(struct evaluation *evaluation,
+                         const struct gg_compiled_expression *node)
+{
+    if (evaluation->match->condition_count < GG_MATCH_MAX_CONDITIONS) {
+        size_t index = evaluation->match->condition_count++;
+        evaluation->match->condition_indexes[index] =
+            (uint32_t)(node - evaluation->nodes);
+        evaluation->match->conditions[index] = node->location;
+    }
+}
+
+static struct gg_event_value compare_values(
+    struct evaluation *evaluation,
+    const struct gg_compiled_expression *node,
+    struct gg_event_value left, struct gg_event_value right)
+{
+    bool result = false;
+    size_t index;
+
+    if (!left.available || !right.available) {
+        evaluation->engine->totals.unavailable++;
+        return unavailable(GG_VALUE_BOOL);
+    }
+    switch (node->operator) {
+    case GG_OPERATOR_EQUAL:
+    case GG_OPERATOR_NOT_EQUAL:
+        if (left.type == GG_VALUE_STRING || left.type == GG_VALUE_PATH)
+            result = string_equal(left.string, right.string);
+        else if (left.type == GG_VALUE_INTEGER)
+            result = left.integer == right.integer;
+        else if (left.type == GG_VALUE_BOOL)
+            result = left.boolean == right.boolean;
+        else if (left.type == GG_VALUE_IP)
+            result = ip_equal(&left.ip, &right.ip);
+        else if (left.type == GG_VALUE_PROCESS_OBJECT ||
+                 left.type == GG_VALUE_FILE_OBJECT)
+            result = object_equal(left.object, right.object);
+        if (node->operator == GG_OPERATOR_NOT_EQUAL)
+            result = !result;
+        break;
+    case GG_OPERATOR_LESS: result = left.integer < right.integer; break;
+    case GG_OPERATOR_LESS_EQUAL: result = left.integer <= right.integer; break;
+    case GG_OPERATOR_GREATER: result = left.integer > right.integer; break;
+    case GG_OPERATOR_GREATER_EQUAL: result = left.integer >= right.integer; break;
+    case GG_OPERATOR_CONTAINS:
+        if (left.type == GG_VALUE_LIST) {
+            for (index = 0; index < left.strings.count && !result; index++)
+                result = string_equal(left.strings.items[index], right.string);
+        } else {
+            result = string_contains(left.string, right.string);
+        }
+        break;
+    case GG_OPERATOR_STARTS_WITH:
+        result = right.string.size <= left.string.size &&
+                 memcmp(left.string.data, right.string.data,
+                        right.string.size) == 0;
+        break;
+    case GG_OPERATOR_ENDS_WITH:
+        result = right.string.size <= left.string.size &&
+                 memcmp(left.string.data + left.string.size - right.string.size,
+                        right.string.data, right.string.size) == 0;
+        break;
+    case GG_OPERATOR_MATCHES:
+        result = wildcard_match(left.string, right.string);
+        break;
+    case GG_OPERATOR_UNDER:
+        result = path_under(left.string, right.string);
+        break;
+    case GG_OPERATOR_OVERLAPS:
+        result = range_overlaps(left.range, right.range);
+        break;
+    default:
+        evaluation->engine->totals.evaluation_errors++;
+        return unavailable(GG_VALUE_BOOL);
+    }
+    if (result)
+        add_evidence(evaluation, node);
+    return boolean_value(result);
+}
+
+static struct gg_event_value evaluate_in(
+    struct evaluation *evaluation,
+    const struct gg_compiled_expression *node,
+    struct gg_event_value left)
+{
+    const struct gg_compiled_expression *right =
+        &evaluation->nodes[node->right];
+    bool result = false;
+    uint32_t index;
+
+    if (!left.available) {
+        evaluation->engine->totals.unavailable++;
+        return unavailable(GG_VALUE_BOOL);
+    }
+    if (right->type == GG_VALUE_CIDR) {
+        struct gg_event_value network = literal_value(evaluation, right);
+        result = ip_in_cidr(&left.ip, &network.ip);
+    } else if (right->type == GG_VALUE_LIST) {
+        for (index = 0; index < right->item_count && !result; index++) {
+            struct gg_event_value item = evaluate(
+                evaluation, right->first_item + index);
+            if (left.type == GG_VALUE_STRING || left.type == GG_VALUE_PATH)
+                result = string_equal(left.string, item.string);
+            else if (left.type == GG_VALUE_INTEGER)
+                result = left.integer == item.integer;
+            else if (left.type == GG_VALUE_IP && item.type == GG_VALUE_CIDR)
+                result = ip_in_cidr(&left.ip, &item.ip);
+        }
+    }
+    if (result)
+        add_evidence(evaluation, node);
+    return boolean_value(result);
+}
+
+static struct gg_event_value evaluate(struct evaluation *evaluation,
+                                      uint32_t node_index)
+{
+    const struct gg_compiled_expression *node;
+    struct gg_event_value left, right;
+    size_t evidence_before;
+
+    if (node_index >= evaluation->image->node_count) {
+        evaluation->engine->totals.evaluation_errors++;
+        return unavailable(GG_VALUE_INVALID);
+    }
+    node = &evaluation->nodes[node_index];
+    switch (node->kind) {
+    case GG_EXPRESSION_LITERAL:
+        return literal_value(evaluation, node);
+    case GG_EXPRESSION_FIELD:
+        if (node->field_id >= GG_FIELD_COUNT ||
+            !evaluation->event->values[node->field_id].available) {
+            evaluation->engine->totals.unavailable++;
+            return unavailable(node->type);
+        }
+        if (node->type == GG_VALUE_BOOL &&
+            evaluation->event->values[node->field_id].boolean)
+            add_evidence(evaluation, node);
+        return evaluation->event->values[node->field_id];
+    case GG_EXPRESSION_EXISTS:
+        left = evaluate(evaluation, node->left);
+        return boolean_value(left.available);
+    case GG_EXPRESSION_UNARY:
+        left = evaluate(evaluation, node->left);
+        if (!left.available)
+            return unavailable(GG_VALUE_BOOL);
+        if (left.boolean)
+            return boolean_value(false);
+        add_evidence(evaluation, node);
+        return boolean_value(true);
+    case GG_EXPRESSION_BINARY:
+        evidence_before = evaluation->match->condition_count;
+        left = evaluate(evaluation, node->left);
+        /* Missing values use Kleene three-valued logic: false dominates AND,
+         * true dominates OR, and NOT preserves unavailable. */
+        if (node->operator == GG_OPERATOR_AND) {
+            right = evaluate(evaluation, node->right);
+            if ((left.available && !left.boolean) ||
+                (right.available && !right.boolean)) {
+                evaluation->match->condition_count = evidence_before;
+                return boolean_value(false);
+            }
+            if (!left.available || !right.available) {
+                evaluation->match->condition_count = evidence_before;
+                return unavailable(GG_VALUE_BOOL);
+            }
+            return boolean_value(true);
+        }
+        if (node->operator == GG_OPERATOR_OR) {
+            if (left.available && left.boolean)
+                return left;
+            evaluation->match->condition_count = evidence_before;
+            right = evaluate(evaluation, node->right);
+            if (right.available && right.boolean)
+                return right;
+            if (!left.available || !right.available)
+                return unavailable(GG_VALUE_BOOL);
+            return boolean_value(false);
+        }
+        if (node->operator == GG_OPERATOR_IN)
+            return evaluate_in(evaluation, node, left);
+        right = evaluate(evaluation, node->right);
+        return compare_values(evaluation, node, left, right);
+    default:
+        evaluation->engine->totals.evaluation_errors++;
+        return unavailable(GG_VALUE_INVALID);
+    }
+}
+
+static uint64_t mix_hash(uint64_t hash, uint64_t value)
+{
+    hash ^= value + 0x9e3779b97f4a7c15ULL + (hash << 6) + (hash >> 2);
+    return hash;
+}
+
+static uint64_t event_object_hash(const struct gg_event_view *event)
+{
+    static const enum gg_field_id objects[] = {
+        GG_FIELD_ACTOR, GG_FIELD_FILE, GG_FIELD_EXECUTABLE,
+        GG_FIELD_PARENT, GG_FIELD_TARGET,
+    };
+    uint64_t hash = 0xcbf29ce484222325ULL;
+    size_t index;
+    for (index = 0; index < sizeof(objects) / sizeof(objects[0]); index++) {
+        const struct gg_event_value *value = &event->values[objects[index]];
+        if (!value->available)
+            continue;
+        hash = mix_hash(hash, objects[index]);
+        hash = mix_hash(hash, value->object.first);
+        hash = mix_hash(hash, value->object.second);
+    }
+    return hash;
+}
+
+static bool cooldown_suppresses(struct gg_engine *engine, uint32_t rule_index,
+                                const struct gg_event_view *event)
+{
+    uint64_t hash = event_object_hash(event);
+    size_t index, replacement = 0;
+    uint64_t oldest = UINT64_MAX;
+    struct gg_suppression_entry *entry;
+
+    /* The fixed table makes alert suppression memory use independent of event
+     * rate. When full, replace the oldest observation deterministically. */
+    for (index = 0; index < engine->suppression_capacity; index++) {
+        entry = &engine->suppression[index];
+        if (entry->used && entry->rule_index == rule_index &&
+            entry->object_hash == hash) {
+            if (event->timestamp <= entry->timestamp ||
+                event->timestamp - entry->timestamp < GG_COOLDOWN_NS)
+                return true;
+            entry->timestamp = event->timestamp;
+            return false;
+        }
+        if (!entry->used) {
+            replacement = index;
+            oldest = 0;
+            break;
+        }
+        if (entry->timestamp < oldest) {
+            oldest = entry->timestamp;
+            replacement = index;
+        }
+    }
+    entry = &engine->suppression[replacement];
+    *entry = (struct gg_suppression_entry){
+        .used = true, .rule_index = rule_index,
+        .object_hash = hash, .timestamp = event->timestamp,
+    };
+    return false;
+}
+
+int gg_engine_init(struct gg_engine *engine, const struct gg_rule_image *image)
+{
+    if (!engine || !image || image->version != 1)
+        return -EINVAL;
+    memset(engine, 0, sizeof(*engine));
+    engine->suppression = calloc(GG_SUPPRESSION_CAPACITY,
+                                 sizeof(*engine->suppression));
+    if (!engine->suppression)
+        return -ENOMEM;
+    engine->image = image;
+    engine->suppression_capacity = GG_SUPPRESSION_CAPACITY;
+    return 0;
+}
+
+int gg_engine_observe(struct gg_engine *engine,
+                      const struct gg_event_view *event,
+                      gg_match_fn callback, void *context)
+{
+    const struct gg_compiled_rule *rules;
+    const struct gg_compiled_step *steps;
+    const struct gg_compiled_expression *nodes;
+    size_t rule_index;
+    int emitted = 0;
+
+    if (!engine || !engine->image || !event || !callback)
+        return -EINVAL;
+    rules = image_rules(engine->image);
+    steps = image_steps(engine->image);
+    nodes = image_nodes(engine->image);
+    for (rule_index = 0; rule_index < engine->image->rule_count; rule_index++) {
+        const struct gg_compiled_rule *rule = &rules[rule_index];
+        const struct gg_compiled_step *step;
+        struct gg_rule_match match = {0};
+        struct evaluation evaluation;
+        struct gg_event_value result;
+
+        if (rule->is_sequence) {
+            engine->totals.skipped++;
+            continue;
+        }
+        if (rule->first_step >= engine->image->step_count) {
+            engine->totals.evaluation_errors++;
+            continue;
+        }
+        step = &steps[rule->first_step];
+        if (step->source != event->source)
+            continue;
+        match.identifier = (const uint8_t *)engine->image +
+                           rule->identifier_offset;
+        match.identifier_size = rule->identifier_size;
+        match.severity = (enum gg_severity)rule->severity;
+        match.confidence = (enum gg_confidence)rule->confidence;
+        match.event = event;
+        evaluation = (struct evaluation){
+            .image = engine->image, .nodes = nodes, .event = event,
+            .engine = engine, .match = &match,
+        };
+        result = evaluate(&evaluation, step->root_node);
+        if (!result.available || !result.boolean)
+            continue;
+        if (cooldown_suppresses(engine, (uint32_t)rule_index, event)) {
+            engine->totals.suppressed++;
+            continue;
+        }
+        callback(&match, context);
+        engine->totals.emitted++;
+        emitted++;
+    }
+    return emitted;
+}
+
+void gg_engine_destroy(struct gg_engine *engine)
+{
+    if (!engine)
+        return;
+    free(engine->suppression);
+    memset(engine, 0, sizeof(*engine));
+}

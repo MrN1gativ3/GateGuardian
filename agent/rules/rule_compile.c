@@ -209,12 +209,13 @@ static bool object_type(enum gg_value_type type)
     return type == GG_VALUE_PROCESS_OBJECT || type == GG_VALUE_FILE_OBJECT;
 }
 
-static bool validate_ip(const struct gg_text *text, bool cidr)
+static bool parse_ip(const struct gg_text *text, bool cidr,
+                     uint8_t address[16], uint8_t *family_value,
+                     uint8_t *prefix_value)
 {
     char buffer[INET6_ADDRSTRLEN + 8];
     char *slash = NULL, *end;
     unsigned long prefix;
-    uint8_t address[16];
     int family, maximum;
 
     if (!text->size || text->size >= sizeof(buffer))
@@ -231,10 +232,15 @@ static bool validate_ip(const struct gg_text *text, bool cidr)
     maximum = family == AF_INET6 ? 128 : 32;
     if (inet_pton(family, buffer, address) != 1)
         return false;
+    *family_value = family == AF_INET ? 4 : 6;
+    *prefix_value = (uint8_t)maximum;
     if (!cidr)
         return true;
     prefix = strtoul(slash, &end, 10);
-    return *end == 0 && prefix <= (unsigned long)maximum;
+    if (*end != 0 || prefix > (unsigned long)maximum)
+        return false;
+    *prefix_value = (uint8_t)prefix;
+    return true;
 }
 
 static bool validate_pattern(struct compile_context *context,
@@ -413,16 +419,18 @@ static struct compiled_value compile_literal(struct compile_context *context,
     case GG_LITERAL_DURATION: type = GG_VALUE_INTEGER; break;
     default: return invalid_value();
     }
+    node = &context->builder->nodes[index];
     if ((type == GG_VALUE_IP || type == GG_VALUE_CIDR) &&
-        !validate_ip(&syntax->text, type == GG_VALUE_CIDR)) {
+        !parse_ip(&syntax->text, type == GG_VALUE_CIDR, node->ip,
+                  &node->ip_family, &node->ip_prefix)) {
         diagnostic(context->diagnostics, GG_DIAGNOSTIC_ERROR,
                    syntax->location, "invalid IP or CIDR literal");
         return invalid_value();
     }
-    node = &context->builder->nodes[index];
     node->kind = GG_EXPRESSION_LITERAL;
     node->type = type;
-    node->integer = syntax->integer;
+    node->integer = syntax->literal_kind == GG_LITERAL_BOOLEAN ?
+                    syntax->boolean : syntax->integer;
     node->duration_ns = syntax->duration_ns;
     if (syntax->text.size && !append_string(context->builder, &syntax->text,
                                             &node->value_offset,
@@ -476,7 +484,10 @@ static bool binary_types(struct compile_context *context,
     switch (syntax->operator) {
     case GG_OPERATOR_EQUAL:
     case GG_OPERATOR_NOT_EQUAL:
-        valid = types_equal(left.type, right.type);
+        valid = types_equal(left.type, right.type) &&
+                left.type != GG_VALUE_LIST &&
+                left.type != GG_VALUE_MEMORY_RANGE &&
+                left.type != GG_VALUE_CIDR;
         break;
     case GG_OPERATOR_LESS:
     case GG_OPERATOR_LESS_EQUAL:
@@ -486,7 +497,9 @@ static bool binary_types(struct compile_context *context,
         break;
     case GG_OPERATOR_IN:
         valid = (right.type == GG_VALUE_LIST &&
-                 types_equal(left.type, right.element_type)) ||
+                 (types_equal(left.type, right.element_type) ||
+                  (left.type == GG_VALUE_IP &&
+                   right.element_type == GG_VALUE_CIDR))) ||
                 (left.type == GG_VALUE_IP && right.type == GG_VALUE_CIDR);
         break;
     case GG_OPERATOR_CONTAINS:

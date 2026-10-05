@@ -97,6 +97,14 @@ static void test_supported_fields_and_capabilities(void)
     assert(!gg_diagnostics_have_errors(&diagnostics));
     assert_image_offsets(image);
     gg_rule_image_free(image);
+
+    memset(&diagnostics, 0, sizeof(diagnostics));
+    image = compile_ok(
+        "match network where operation == \"connect\""
+        " and event.outcome == \"success\""
+        " and network.address in [cidr\"10.0.0.0/8\", cidr\"192.168.0.0/16\"];",
+        &diagnostics);
+    gg_rule_image_free(image);
 }
 
 static void test_source_types_and_unstable_fields(void)
@@ -113,6 +121,7 @@ static void test_source_types_and_unstable_fields(void)
     compile_bad("match network where network.address == \"127.0.0.1\";");
     compile_bad("match network where network.port in cidr\"10.0.0.0/8\";");
     compile_bad("match process where not process.name;");
+    compile_bad("match process where [\"a\"] == [\"a\"];");
 }
 
 static void test_sequence_relationships(void)

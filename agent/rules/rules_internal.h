@@ -142,6 +142,7 @@ enum gg_field_id {
     GG_FIELD_MEMORY_READ, GG_FIELD_MEMORY_WRITE, GG_FIELD_MEMORY_EXECUTE,
     GG_FIELD_MEMORY_REGION, GG_FIELD_NETWORK_FAMILY, GG_FIELD_NETWORK_ADDRESS,
     GG_FIELD_NETWORK_PORT, GG_FIELD_NETWORK_LOOPBACK, GG_FIELD_NETWORK_PRIVATE,
+    GG_FIELD_COUNT,
 };
 #define GG_SOURCE_MASK_FILE (1u << GG_SOURCE_FILE)
 #define GG_SOURCE_MASK_PROCESS (1u << GG_SOURCE_PROCESS)
@@ -163,6 +164,8 @@ struct gg_compiled_expression {
     uint32_t reference_step, value_offset, value_size;
     int64_t integer;
     uint64_t duration_ns;
+    uint8_t ip[16];
+    uint8_t ip_family, ip_prefix;
     struct gg_source_location location;
 };
 struct gg_compiled_step {

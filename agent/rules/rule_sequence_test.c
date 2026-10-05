@@ -44,6 +44,50 @@ static struct gg_rule_image *compile_sequence(void)
     return image;
 }
 
+static struct gg_rule_image *compile_same_sensor_sequence(void)
+{
+    static const char source[] =
+        "version 1; rule same_actor_exec {"
+        " author \"GateGuardian\"; created \"2026-10-05\";"
+        " modified \"2026-10-05\"; severity medium; confidence high;"
+        " sequence within 30s {"
+        "  first: process where operation == \"exec\";"
+        "  second: process where operation == \"exec\""
+        "   and actor == $first.actor; } }";
+    struct gg_diagnostics diagnostics = {0};
+    struct gg_syntax_pack *syntax = NULL;
+    struct gg_rule_image *image = NULL;
+    assert(gg_rules_parse("same.ggr", (const uint8_t *)source,
+                          strlen(source), &syntax, &diagnostics) == 0);
+    assert(gg_rules_compile(syntax, &image, &diagnostics) == 0);
+    gg_syntax_pack_free(syntax);
+    return image;
+}
+
+static void count_any_match(const struct gg_rule_match *match, void *opaque)
+{
+    struct match_count *count = opaque;
+    assert(match->sequence_step_count == 2);
+    count->value++;
+}
+
+static void process_view(struct gg_event_view *view, uint64_t timestamp,
+                         uint64_t tgid, uint64_t start_ns)
+{
+    static const uint8_t operation[] = "exec";
+    memset(view, 0, sizeof(*view));
+    view->timestamp = timestamp;
+    view->source = GG_SOURCE_PROCESS;
+    view->values[GG_FIELD_EVENT_OPERATION] = (struct gg_event_value){
+        .type = GG_VALUE_STRING, .available = true,
+        .string = {operation, sizeof(operation) - 1},
+    };
+    view->values[GG_FIELD_ACTOR] = (struct gg_event_value){
+        .type = GG_VALUE_PROCESS_OBJECT, .available = true,
+        .object = {tgid, start_ns},
+    };
+}
+
 static void test_reverse_delivery(void)
 {
     struct gg_rule_image *image = compile_sequence();
@@ -158,11 +202,64 @@ static void test_per_rule_capacity(void)
     gg_rule_image_free(image);
 }
 
+static void test_same_sensor_requires_distinct_events(void)
+{
+    struct gg_rule_image *image = compile_same_sensor_sequence();
+    struct gg_engine engine;
+    struct gg_event_view view;
+    struct match_count count = {0};
+
+    assert(gg_engine_init(&engine, image) == 0);
+    process_view(&view, 10000000000ULL, 20, 2);
+    assert(gg_engine_observe(&engine, &view, count_any_match, &count) == 0);
+    assert(count.value == 0);
+    process_view(&view, 11000000000ULL, 20, 2);
+    assert(gg_engine_observe(&engine, &view, count_any_match, &count) == 1);
+    assert(count.value == 1);
+
+    /* Replayed evidence is retained safely but alert cooldown still applies. */
+    assert(gg_engine_observe(&engine, &view, count_any_match, &count) == 0);
+    assert(count.value == 1);
+    assert(engine.totals.suppressed > 0);
+
+    /* Suppression does not stop sequence state from progressing. */
+    process_view(&view, 50000000000ULL, 20, 2);
+    assert(gg_engine_observe(&engine, &view, count_any_match, &count) == 0);
+    process_view(&view, 51000000000ULL, 20, 2);
+    assert(gg_engine_observe(&engine, &view, count_any_match, &count) == 1);
+    assert(count.value == 2);
+    gg_engine_destroy(&engine);
+    gg_rule_image_free(image);
+}
+
+static void test_identity_reuse_and_missing_object(void)
+{
+    struct gg_rule_image *image = compile_same_sensor_sequence();
+    struct gg_engine engine;
+    struct gg_event_view view;
+    struct match_count count = {0};
+
+    assert(gg_engine_init(&engine, image) == 0);
+    process_view(&view, 10000000000ULL, 20, 2);
+    assert(gg_engine_observe(&engine, &view, count_any_match, &count) == 0);
+    /* Reused numeric process ID has a different process-start identity. */
+    process_view(&view, 11000000000ULL, 20, 3);
+    assert(gg_engine_observe(&engine, &view, count_any_match, &count) == 0);
+    process_view(&view, 12000000000ULL, 20, 2);
+    view.values[GG_FIELD_ACTOR].available = false;
+    assert(gg_engine_observe(&engine, &view, count_any_match, &count) == 0);
+    assert(count.value == 0);
+    gg_engine_destroy(&engine);
+    gg_rule_image_free(image);
+}
+
 int main(void)
 {
     test_reverse_delivery();
     test_identity_and_window();
     test_per_rule_capacity();
-    puts("PASS: bounded out-of-order sequence correlation, expiry, and eviction");
+    test_same_sensor_requires_distinct_events();
+    test_identity_reuse_and_missing_object();
+    puts("PASS: bounded cross/same-sensor sequences, expiry, identity, and eviction");
     return 0;
 }

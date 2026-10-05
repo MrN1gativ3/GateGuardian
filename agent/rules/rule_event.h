@@ -105,6 +105,7 @@ struct gg_engine {
     struct gg_sequence_candidate *sequence;
     size_t sequence_capacity;
     uint64_t sequence_watermark;
+    uint64_t sequence_observation_id;
     struct gg_engine_totals totals;
 };
 

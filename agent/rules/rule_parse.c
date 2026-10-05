@@ -48,6 +48,7 @@ static void report(struct parser *parser, struct gg_source_location location,
     if (!parser->diagnostics || parser->diagnostics->count >= GG_MAX_DIAGNOSTICS)
         return;
     diagnostic = &parser->diagnostics->items[parser->diagnostics->count++];
+    diagnostic->level = GG_DIAGNOSTIC_ERROR;
     diagnostic->location = location;
     va_start(arguments, format);
     vsnprintf(diagnostic->message, sizeof(diagnostic->message), format, arguments);

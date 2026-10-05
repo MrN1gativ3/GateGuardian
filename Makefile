@@ -51,11 +51,20 @@ clean:
 	rm -f $(BPF_DIR)/*.o
 	rm -f $(LOADERS)
 	rm -f $(RULES_DIR)/rule_parse_test
+	rm -f $(RULES_DIR)/rule_compile_test
 
 rule-parse-test: $(RULES_DIR)/rule_parse_test
 	./$(RULES_DIR)/rule_parse_test
 
+rule-compile-test: $(RULES_DIR)/rule_compile_test
+	./$(RULES_DIR)/rule_compile_test
+
+rule-tests: rule-parse-test rule-compile-test
+
 $(RULES_DIR)/rule_parse_test: $(RULES_DIR)/rule_parse_test.c $(RULES_DIR)/rule_parse.c $(RULES_DIR)/rules.h $(RULES_DIR)/rules_internal.h
 	$(CC) $(TEST_CFLAGS) -I$(RULES_DIR) -o $@ $(RULES_DIR)/rule_parse_test.c $(RULES_DIR)/rule_parse.c $(TEST_LDFLAGS)
 
-.PHONY: all clean rule-parse-test
+$(RULES_DIR)/rule_compile_test: $(RULES_DIR)/rule_compile_test.c $(RULES_DIR)/rule_parse.c $(RULES_DIR)/rule_schema.c $(RULES_DIR)/rule_compile.c $(RULES_DIR)/rules.h $(RULES_DIR)/rules_internal.h
+	$(CC) $(TEST_CFLAGS) -I$(RULES_DIR) -o $@ $(RULES_DIR)/rule_compile_test.c $(RULES_DIR)/rule_parse.c $(RULES_DIR)/rule_schema.c $(RULES_DIR)/rule_compile.c $(TEST_LDFLAGS)
+
+.PHONY: all clean rule-parse-test rule-compile-test rule-tests

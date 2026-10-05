@@ -137,6 +137,7 @@ static void test_sequence_relationships(void)
     compile_bad("sequence within 5s { first: file where operation == \"write\"; second: process where actor == $first.file; }");
     compile_bad("sequence within 5s { first: process where operation == \"exec\"; second: network where network.port == 443; }");
     compile_bad("sequence within 5s { first: process where operation == \"exec\"; second: network where actor == $first.actor or network.port == 443; }");
+    compile_bad("sequence within 5s { first: network where operation == \"connect\"; second: network where actor == $first.actor and network.port == $first.network.port; }");
 }
 
 static void test_metadata_and_wildcards(void)

@@ -390,6 +390,12 @@ static struct compiled_value compile_field(struct compile_context *context,
                    field->name);
         return invalid_value();
     }
+    if (reference && !object_type(field->type)) {
+        diagnostic(context->diagnostics, GG_DIAGNOSTIC_ERROR,
+                   syntax->location,
+                   "sequence references are limited to semantic objects");
+        return invalid_value();
+    }
     context->capabilities |= field->capabilities;
     if (!reference)
         track_field(context, field->id);
@@ -599,6 +605,16 @@ static struct compiled_value compile_expression(struct compile_context *context,
                 return invalid_value();
             }
         } else if (!binary_types(context, syntax, left, right)) {
+            return invalid_value();
+        }
+        if ((left.reference || right.reference) &&
+            (!positive || syntax->operator != GG_OPERATOR_EQUAL ||
+             !object_type(left.type) || left.type != right.type ||
+             !((left.reference && right.local_field) ||
+               (right.reference && left.local_field)))) {
+            diagnostic(context->diagnostics, GG_DIAGNOSTIC_ERROR,
+                       syntax->location,
+                       "sequence references require a positive object equality");
             return invalid_value();
         }
         if (positive && syntax->operator == GG_OPERATOR_EQUAL &&

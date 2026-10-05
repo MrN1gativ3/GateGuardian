@@ -12,6 +12,9 @@
 #define GG_EVENT_MAX_ARGUMENTS 64u
 #define GG_MATCH_MAX_CONDITIONS 64u
 #define GG_SUPPRESSION_CAPACITY 2048u
+#define GG_SEQUENCE_CAPACITY 2048u
+#define GG_SEQUENCE_PER_RULE_CAPACITY 128u
+#define GG_SEQUENCE_SEARCH_LIMIT 4096u
 
 struct gg_string_view {
     const uint8_t *data;
@@ -76,6 +79,8 @@ struct gg_rule_match {
     size_t condition_count;
     uint32_t condition_indexes[GG_MATCH_MAX_CONDITIONS];
     struct gg_source_location conditions[GG_MATCH_MAX_CONDITIONS];
+    size_t sequence_step_count;
+    uint64_t sequence_timestamps[GG_MAX_RULE_STEPS];
 };
 
 typedef void (*gg_match_fn)(const struct gg_rule_match *match, void *context);
@@ -86,13 +91,20 @@ struct gg_engine_totals {
     uint64_t skipped;
     uint64_t unavailable;
     uint64_t evaluation_errors;
+    uint64_t sequence_expired;
+    uint64_t sequence_evicted;
+    uint64_t sequence_search_limited;
 };
 
 struct gg_suppression_entry;
+struct gg_sequence_candidate;
 struct gg_engine {
     const struct gg_rule_image *image;
     struct gg_suppression_entry *suppression;
     size_t suppression_capacity;
+    struct gg_sequence_candidate *sequence;
+    size_t sequence_capacity;
+    uint64_t sequence_watermark;
     struct gg_engine_totals totals;
 };
 

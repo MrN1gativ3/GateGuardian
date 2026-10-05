@@ -53,6 +53,7 @@ clean:
 	rm -f $(RULES_DIR)/rule_parse_test
 	rm -f $(RULES_DIR)/rule_compile_test
 	rm -f $(RULES_DIR)/rule_engine_test
+	rm -f $(RULES_DIR)/rule_sequence_test
 
 rule-parse-test: $(RULES_DIR)/rule_parse_test
 	./$(RULES_DIR)/rule_parse_test
@@ -67,6 +68,17 @@ rule-engine-test: $(RULES_DIR)/rule_engine_test
 
 rule-tests: rule-engine-test
 
+rule-sequence-test: $(RULES_DIR)/rule_sequence_test
+	./$(RULES_DIR)/rule_sequence_test
+
+rule-tests: rule-sequence-test
+
+$(RULES_DIR)/rule_sequence_test: $(RULES_DIR)/rule_sequence_test.c $(RULES_DIR)/rule_event.c $(RULES_DIR)/rule_engine.c
+	$(CC) $(TEST_CFLAGS) -I$(RULES_DIR) -I$(INC_DIR) -I$(LOADER_DIR) \
+		-o $@ $(RULES_DIR)/rule_sequence_test.c $(RULES_DIR)/rule_parse.c \
+		$(RULES_DIR)/rule_schema.c $(RULES_DIR)/rule_compile.c \
+		$(RULES_DIR)/rule_event.c $(RULES_DIR)/rule_engine.c $(TEST_LDFLAGS)
+
 $(RULES_DIR)/rule_engine_test: $(RULES_DIR)/rule_engine_test.c $(RULES_DIR)/rule_event.c $(RULES_DIR)/rule_engine.c
 	$(CC) $(TEST_CFLAGS) -I$(RULES_DIR) -I$(INC_DIR) -I$(LOADER_DIR) \
 		-o $@ $(RULES_DIR)/rule_engine_test.c $(RULES_DIR)/rule_parse.c \
@@ -79,4 +91,5 @@ $(RULES_DIR)/rule_parse_test: $(RULES_DIR)/rule_parse_test.c $(RULES_DIR)/rule_p
 $(RULES_DIR)/rule_compile_test: $(RULES_DIR)/rule_compile_test.c $(RULES_DIR)/rule_parse.c $(RULES_DIR)/rule_schema.c $(RULES_DIR)/rule_compile.c $(RULES_DIR)/rules.h $(RULES_DIR)/rules_internal.h
 	$(CC) $(TEST_CFLAGS) -I$(RULES_DIR) -o $@ $(RULES_DIR)/rule_compile_test.c $(RULES_DIR)/rule_parse.c $(RULES_DIR)/rule_schema.c $(RULES_DIR)/rule_compile.c $(TEST_LDFLAGS)
 
-.PHONY: all clean rule-parse-test rule-compile-test rule-engine-test rule-tests
+.PHONY: all clean rule-parse-test rule-compile-test rule-engine-test \
+	rule-sequence-test rule-tests

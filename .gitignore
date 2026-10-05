@@ -1,6 +1,7 @@
 # Private notes / session context (never committed)
 notes/
 tests/
+tools/
 
 # Build artifacts
 *.o
@@ -12,6 +13,8 @@ agent/rules/ggrcheck
 agent/loader/*_test
 agent/rules/embedded_rules.c
 *.out
+__pycache__/
+*.pyc
 
 # Editor / OS noise
 *.swp

@@ -83,3 +83,77 @@ export function formatRate(n) {
   if (n >= 1000) return `${(n / 1000).toFixed(1)}k/s`;
   return `${Math.round(n)}/s`;
 }
+
+// --- monotonic time ---------------------------------------------------------
+// The sensors stamp every event with CLOCK_MONOTONIC: nanoseconds elapsed since
+// boot. So 301401776793204 is not a date, it is "the host had been up for
+// 3d 11h 43m". Reading it raw is impossible, so convert it to a duration, and
+// map it back to wall clock using the alert's own pair of clocks.
+
+const NS_PER_MS = 1000000n;
+
+function toNs(value) {
+  if (value === undefined || value === null || value === "") return null;
+  try {
+    const n = BigInt(String(value).trim());
+    return n >= 0n ? n : null;
+  } catch {
+    return null;
+  }
+}
+
+// Parse as BigInt first: a nanosecond counter passes Number.MAX_SAFE_INTEGER
+// after ~104 days of uptime, and Number() would silently round it away.
+function nsDeltaMs(from, to) {
+  const a = toNs(from);
+  const b = toNs(to);
+  if (a === null || b === null) return null;
+  return Number(b - a) / 1e6;
+}
+
+function durationMs(totalMs) {
+  const total = Math.floor(totalMs);
+  const ms = total % 1000;
+  const s = Math.floor(total / 1000) % 60;
+  const m = Math.floor(total / 60000) % 60;
+  const h = Math.floor(total / 3600000) % 24;
+  const d = Math.floor(total / 86400000);
+  const parts = [];
+  if (d) parts.push(`${d}d`);
+  if (d || h) parts.push(`${h}h`);
+  if (d || h || m) parts.push(`${m}m`);
+  parts.push(`${s}.${String(ms).padStart(3, "0")}s`);
+  return parts.join(" ");
+}
+
+// "3d 11h 43m 21.776s" for a monotonic reading; null when it is not one.
+export function formatSinceBoot(ns) {
+  const n = toNs(ns);
+  if (n === null) return null;
+  return durationMs(Number(n / NS_PER_MS));
+}
+
+// Wall clock for any monotonic reading carried by an alert. alert.ts is the
+// wall time of alert.monotonic_ns, so shifting by the monotonic delta lands on
+// the right instant. The agent posts in ~0.5s batches and the two clocks may
+// drift, so this is accurate to about a second — formatTime already stops at
+// whole seconds, which is the honest resolution.
+export function wallClockAt(alert, ns) {
+  if (!alert) return null;
+  const delta = nsDeltaMs(alert.monotonic_ns, ns);
+  const ts = Number(alert.ts);
+  if (delta === null || !Number.isFinite(ts)) return null;
+  const wall = ts + delta;
+  return Number.isFinite(wall) ? wall : null;
+}
+
+// Distance of a reading from the alert's own event time, for ordering steps on
+// a timeline: "2.404s before match".
+export function offsetFrom(alert, ns) {
+  const delta = nsDeltaMs(alert.monotonic_ns, ns);
+  if (delta === null) return null;
+  const abs = Math.abs(delta);
+  if (abs < 1) return "at match";
+  const magnitude = durationMs(abs);
+  return delta < 0 ? `${magnitude} before match` : `${magnitude} after match`;
+}

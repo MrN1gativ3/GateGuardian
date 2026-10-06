@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { Link, useParams } from "react-router-dom";
-import { api, formatTime, timeAgo } from "../api.js";
+import { api, formatSinceBoot, formatTime, offsetFrom, timeAgo, wallClockAt } from "../api.js";
 import { useAuth, hasRole } from "../auth.jsx";
 import {
   ClassificationBadge,
@@ -156,12 +156,13 @@ export default function AlertDetail() {
               <Field label="Outcome" value={alert.outcome || "—"} mono />
               <Field label="Block action" value={alert.action_block ? "requested" : "monitor only"} />
               <Field label="TGID" value={alert.tgid || "—"} mono />
+              <Field label="Process started" value={wallText(alert, alert.process_start_ns)} mono />
+              <Field label="Event time" value={formatTime(alert.ts)} mono />
               <Field
-                label="Process start (ns)"
-                value={alert.process_start_ns || "—"}
+                label="Uptime at event"
+                value={formatSinceBoot(alert.monotonic_ns) || "—"}
                 mono
               />
-              <Field label="Timestamp (ns)" value={alert.monotonic_ns || "—"} mono />
             </dl>
           </Panel>
 
@@ -242,15 +243,15 @@ export default function AlertDetail() {
                 <TimelineStep
                   label={`Matched: ${alert.source} ${alert.operation}`}
                   time={formatTime(alert.ts)}
-                  ns={alert.monotonic_ns}
+                  sub={uptimeLabel(alert.monotonic_ns)}
                   primary
                 />
                 {alert.steps.map((s, i) => (
                   <TimelineStep
                     key={i}
                     label={`Stage ${s.index} evidence`}
-                    time={i === alert.steps.length - 1 ? formatTime(alert.ts) : "earlier stage"}
-                    ns={s.monotonic_ns}
+                    time={wallText(alert, s.monotonic_ns)}
+                    sub={offsetFrom(alert, s.monotonic_ns) || undefined}
                   />
                 ))}
               </ol>
@@ -302,7 +303,7 @@ export default function AlertDetail() {
                         {humanize(k)}
                       </td>
                       <td className="break-all px-4 py-1.5 font-mono text-xs text-zinc-300">
-                        {formatValue(v)}
+                        {formatValue(k, v)}
                       </td>
                     </tr>
                   ))}
@@ -453,6 +454,21 @@ export default function AlertDetail() {
   );
 }
 
+// Wall clock for a monotonic reading on this alert. When there is no wall
+// timestamp to anchor it to, fall back to the uptime reading rather than
+// showing raw digits.
+function wallText(alert, ns) {
+  const wall = wallClockAt(alert, ns);
+  if (wall) return formatTime(wall);
+  const since = formatSinceBoot(ns);
+  return since ? `${since} after boot` : "—";
+}
+
+function uptimeLabel(ns) {
+  const since = formatSinceBoot(ns);
+  return since ? `${since} after boot` : undefined;
+}
+
 function Field({ label, value, mono }) {
   return (
     <div>
@@ -472,7 +488,7 @@ function Label({ children }) {
   );
 }
 
-function TimelineStep({ label, time, ns, primary }) {
+function TimelineStep({ label, time, sub, primary }) {
   return (
     <li className="relative">
       <span
@@ -482,7 +498,8 @@ function TimelineStep({ label, time, ns, primary }) {
       />
       <div className="text-sm text-zinc-300">{label}</div>
       <div className="text-xs text-zinc-500">
-        {time} {ns && <span className="font-mono">· {ns} ns</span>}
+        {time}
+        {sub && <span className="font-mono"> · {sub}</span>}
       </div>
     </li>
   );
@@ -526,10 +543,17 @@ function humanize(key) {
   return key.replace(/_/g, " ").toLowerCase();
 }
 
-function formatValue(value) {
+function formatValue(key, value) {
   if (value === null || value === undefined || value === "") return "—";
   if (typeof value === "object") return JSON.stringify(value);
-  return String(value);
+  const text = String(value);
+  // CLOCK_MONOTONIC readings keep their exact digits for correlation, with the
+  // human meaning appended so nobody has to decode 301401776793204 themselves.
+  if (typeof key === "string" && key.endsWith("_NS")) {
+    const since = formatSinceBoot(value);
+    if (since) return `${text} ns · ${since} after boot`;
+  }
+  return text;
 }
 
 /* The sensor emits mode in decimal; analysts read permissions in octal. */

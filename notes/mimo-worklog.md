@@ -47,16 +47,20 @@ cd server && GG_ADMIN_PASSWORD='a-long-password' node server/index.js
 
 ---
 
-## 2026-10-07 — Live Fedora install verified; uninstall handed to owner (PARTIAL)
+## 2026-10-07 — Live Fedora install verified, then uninstalled (COMPLETE)
 
-**Status: the install the owner ran at 23:46 on 2026-10-06 is healthy and all
-three sensors load — the "blocked: needs root" item is RESOLVED. The uninstall
-itself cannot be run by MiMo: `sudo -n true` → "a password is required".**
+**Status: the install the owner ran at 23:46 on 2026-10-06 was healthy with
+all three sensors loading — the "blocked: needs root" item is RESOLVED — and
+the uninstall that followed has been verified complete. Only residue is 35
+coredumps (1.2 MB) needing root; the cleanup command is below.**
+
+Method note: `sudo -n true` → "a password is required", so nothing here used
+root. Live status was read with `systemctl`/`journalctl` (readable
+unprivileged) and the removal was confirmed the same way.
 
 ### Live results, captured before removal
 
-Evidence gathered with read-only access (`systemctl`, `journalctl`) — no root
-needed, so this did not require the password:
+Read-only access, no password needed:
 
 | Check | Result |
 |---|---|
@@ -137,6 +141,55 @@ Base run without `--purge` keeps `/var/lib/gateguardian` and the
 is wanted for something.
 
 Nothing was removed by MiMo.
+
+### Uninstall verified complete — 2026-10-07 (owner ran `--purge`)
+
+Checked after the owner executed the uninstaller:
+
+| Check | Result |
+|---|---|
+| Units loaded | none (`systemctl list-units`) |
+| Unit files registered | none; `LoadState=not-found` |
+| `/etc/systemd/system/gateguardian-*.service` | removed |
+| `/opt/gateguardian` (was 73M) | removed |
+| `/usr/local/sbin/gateguardianctl` | removed |
+| `/var/lib/gateguardian` | removed → **`--purge` was used** |
+| user `gateguardian-server` (uid 963) | removed |
+| `/etc/gateguardian` | absent (was never present) |
+| Running processes | none |
+| Port 3000 | free |
+| Journal, last 1000 lines | 0 matches for "gateguardian" |
+| BPF programs in kernel | 0 matching |
+
+**Only residue: 35 coredumps (~1.2 MB)** in `/var/lib/systemd/coredump/`,
+root-owned mode 640 so MiMo cannot delete them:
+
+- 3 from ad-hoc binaries compiled in `/tmp` on 2026-10-05 (04:48–04:56):
+  `gateguardian-process-event-test`, `gateguardian-detection-test`,
+  `gg-file-event`.
+- 32 from repo test binaries on 2026-10-05/06: `rule_parse_test`,
+  `rule_compile_test`, `rule_engine_test`, `rule_sequence_test`,
+  `rule_pack_test`, `rule_parity_test`, `rule_files_test` — all **SIGABRT**,
+  i.e. `assert()` firing while those tests were still failing during
+  development.
+
+Useful side-observation: the newest GateGuardian coredump is from
+2026-10-06 17:01, and every test run since (23:xx on 10-06, 00:xx on 10-07)
+produced **none** — the suites now abort only on real failure, so a passing
+run leaves no dump. A fresh coredump therefore means a test actually failed.
+
+Cleanup for the owner (leaves the unrelated Discord/gnome dumps alone):
+
+```sh
+sudo rm -f /var/lib/systemd/coredump/core.gateguardian-* \
+             /var/lib/systemd/coredump/core.gg-file-event-* \
+             /var/lib/systemd/coredump/core.rule_*
+```
+
+Also swept `/etc`, `/var`, `/opt`, `/usr/local`, `/run` for `*gateguardian*`
+— only the two coredump paths matched. The repository at
+`/home/mrn1gativ3/GateGuardian` is untouched, `main` in sync with
+`origin/main`.
 
 ---
 
@@ -230,14 +283,16 @@ says local `.ggr` rules are ignored "so they do not ... expose private rules".
 
 Check each entry's status — only unmarked items are untouched. Newest first.
 
-1. **Run the uninstall** — the install from 2026-10-06 23:46 is still live on
-   this machine. `sudo ./deploy/uninstall-fedora.sh --purge` (needs the
-   owner's password; MiMo has none, `sudo -n true` → "a password is
-   required"). `--purge` matters: without it the dashboard DB in
-   `/var/lib/gateguardian/server/` and the `gateguardian-server` account
-   survive. Captured before removal: `NRestarts=0` over 56 min, all three
-   sensors loaded, `rules: active=14`, zero journal warnings. Full detail in
-   the "Live Fedora install verified" entry above.
+1. ~~**Run the uninstall**~~ — **DONE 2026-10-07, verified complete.** Owner
+   ran `--purge`; every path checked clean (units `LoadState=not-found`,
+   `/opt/gateguardian` gone, `/var/lib/gateguardian` gone, service account
+   gone, port 3000 free, 0 journal matches, 0 BPF programs in kernel). See
+   the verification table in the "Live Fedora install verified" entry.
+   **Left over: 35 coredumps (~1.2 MB)** in `/var/lib/systemd/coredump/`,
+   root-owned — give the owner the `sudo rm -f .../core.gateguardian-*
+   .../core.gg-file-event-* .../core.rule_*` command. Rule of thumb for the
+   future: a GateGuardian coredump means an `assert()` fired, i.e. a test
+   really failed; passing runs since 2026-10-06 17:01 produce none.
 2. **F7** — `deploy/uninstall-fedora.sh --check` prints `run this
    uninstaller with sudo` and exits before the check runs, unlike
    `install-fedora.sh --check` which works unprivileged. Honour `--check`

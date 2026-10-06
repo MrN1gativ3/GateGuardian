@@ -47,6 +47,79 @@ cd server && GG_ADMIN_PASSWORD='a-long-password' node server/index.js
 
 ---
 
+## 2026-10-07 — Live Fedora install verified; uninstall handed to owner (PARTIAL)
+
+**Status: the install the owner ran at 23:46 on 2026-10-06 is healthy and all
+three sensors load — the "blocked: needs root" item is RESOLVED. The uninstall
+itself cannot be run by MiMo: `sudo -n true` → "a password is required".**
+
+### Live results, captured before removal
+
+Evidence gathered with read-only access (`systemctl`, `journalctl`) — no root
+needed, so this did not require the password:
+
+| Check | Result |
+|---|---|
+| `NRestarts` | **0** over 56 minutes — the signal the worklog says to trust over `is-active` |
+| Active since | 2026-10-06 23:46:21 IST, main PID 561557 + loader 561581 |
+| BPF objects | all three loaded (`file.bpf.o`, `process.bpf.o`, `network.bpf.o`) |
+| Rules | `GateGuardian rules: active=14 source=rules/default.ggr revision=0` |
+| Sensors | process `policy=monitor-only`, file `attempts/checks`, network `IPv4/IPv6 connect, bind, accept` |
+| Detections | `Detection totals: emitted=144 suppressed=10 evaluation_errors=0` |
+| Journal | **zero** entries at `warning`/`err` priority since install |
+| Installed size | `/opt/gateguardian` = 73M |
+
+**This validates the F5b fix on a real kernel.** `process.bpf.o` is the object
+that had `bpf_d_path` inlined into `raw_tp/sched_process_exec`; it loads and
+stays loaded on Fedora 44 (kernel 7.2.7-200.fc44, BPF LSM on, SELinux
+Enforcing) with no verifier rejection and no restart loop. All three sensors
+report, unlike the Ubuntu beta run where only the network sensor loaded.
+
+The two stop/start cycles inside 23:46:00–23:46:21 are the installer
+restarting the unit, not crashes; `NRestarts=0` covers everything after the
+final start.
+
+### Telemetry observations for Codex (not defects, but worth a look)
+
+From the 5-second totals printed while idle:
+
+- `File telemetry totals: buffer_full=384794 capture_failures=134` — file
+  events are being dropped under ring-buffer pressure on a desktop workload.
+  Largest drop count in the run.
+- `Network telemetry totals: capture_failures=5378 unsupported_family=5509` —
+  over 5k events with an unsupported address family.
+- `Detection totals: unavailable=32276786` and `sequence_evicted=59476` —
+  both large; worth confirming these counters mean what the labels imply.
+- `Enrichment: proc_attempts=4997 proc_loaded=849 proc_rejected=4148` — ~84%
+  of process lookups rejected; normal for short-lived processes, but worth
+  reading against `stale=1899`.
+
+### New defect: `uninstall-fedora.sh --check` demands root
+
+`deploy/install-fedora.sh --check` runs preflight **without** root (validated
+2026-10-06), but `deploy/uninstall-fedora.sh --check` prints
+`run this uninstaller with sudo` and exits before doing anything. Inconsistent
+with its sibling and useless as a dry run. Trivial fix: honour `--check`
+before the root gate. **Add to the F-list (F7).**
+
+### Uninstall — owner must run it
+
+`deploy/uninstall-fedora.sh` does, in order: `systemctl disable --now` both
+units, delete `/etc/systemd/system/gateguardian-{agent,server}.service`,
+delete `/usr/local/sbin/gateguardianctl`, `daemon-reload`, `rm -rf
+/opt/gateguardian`. The dashboard database lives under
+`/opt/gateguardian/current/server/data/`, so it goes with step 5 — there is no
+separate `--purge` needed for this install.
+
+```sh
+cd /home/mrn1gativ3/GateGuardian
+sudo ./deploy/uninstall-fedora.sh
+```
+
+Nothing was removed by MiMo.
+
+---
+
 ## 2026-10-07 — Published everything to GitHub + clone-and-run audit (COMPLETE)
 
 **Status: `main` pushed and in sync at `233955a`. Proven from a throwaway
@@ -135,33 +208,43 @@ says local `.ggr` rules are ignored "so they do not ... expose private rules".
 
 ### Open items handed to Codex
 
-Nothing below is started. Newest first.
+Check each entry's status — only unmarked items are untouched. Newest first.
 
-1. **Live Fedora install still not run** — `sudo` needs a password here, so no
-   BPF object has ever been loaded on Fedora 44 (kernel 7.2.7-200.fc44,
-   BPF LSM on, `bpf_path_d_path` present, SELinux **Enforcing**/targeted —
-   the untested suspect, `/opt` is `system_u:object_r:usr_t:s0`). Owner runs
-   `./scripts/build-fedora.sh` → `sudo ./deploy/install-fedora.sh` →
-   `gateguardianctl status` → trigger rules at `http://127.0.0.1:3000`. If the
-   agent will not stay up: `sudo journalctl -u gateguardian-agent -n 80
-   --no-pager`. Healthy line is `GateGuardian rules: active=14`; check
-   `NRestarts`, not `is-active` (Ubuntu reported `active` through 721
+1. **Run the uninstall** — the install from 2026-10-06 23:46 is still live on
+   this machine. `sudo ./deploy/uninstall-fedora.sh` (needs the owner's
+   password; MiMo has none, `sudo -n true` → "a password is required").
+   Captured before removal: `NRestarts=0` over 56 min, all three sensors
+   loaded, `rules: active=14`, zero journal warnings. Full detail in the
+   "Live Fedora install verified" entry above.
+2. **F7** — `deploy/uninstall-fedora.sh --check` prints `run this
+   uninstaller with sudo` and exits before the check runs, unlike
+   `install-fedora.sh --check` which works unprivileged. Honour `--check`
+   before the root gate.
+3. ~~**Live Fedora install**~~ — **DONE 2026-10-07.** All three sensors load
+   on Fedora 44 (kernel 7.2.7-200.fc44, SELinux Enforcing), 14 rules active,
+   `NRestarts=0`, F5b validated against a real verifier. Kept for reference:
+   the healthy line is `GateGuardian rules: active=14`, and `NRestarts` is the
+   signal to trust over `is-active` (Ubuntu reported `active` through 721
    restarts).
-2. **F1** — `scripts/build-beta.sh` writes an **absolute path** into the
+4. **F1** — `scripts/build-beta.sh` writes an **absolute path** into the
    `.sha256` file, so the checksum is not portable.
-3. **F2** — `deploy/install-ubuntu.sh` clobbers `VERSION` by sourcing
+5. **F2** — `deploy/install-ubuntu.sh` clobbers `VERSION` by sourcing
    `/etc/os-release` in the current shell; also health-check defects.
-4. **F3** — recorded in the 2026-10-06 Ubuntu beta live test entry.
-5. **F6** — `bpf_path_d_path` kfunc is absent before Linux 6.12
+6. **F3** — recorded in the 2026-10-06 Ubuntu beta live test entry.
+7. **F6** — `bpf_path_d_path` kfunc is absent before Linux 6.12
    (`agent/file.bpf.c`). Not a Fedora blocker, the kfunc is present here.
-6. **Known gap left by the F5b fix** — `GG_FIELD_PROCESS_PATH` now reads the
+8. **Known gap left by the F5b fix** — `GG_FIELD_PROCESS_PATH` now reads the
    invocation name (`bprm->filename`), so `cd /tmp && ./payload` reports
    `./payload` and `TEMP_EXECUTION` misses it. Deliberately not papered over
    with a pid→path map: a stale pid reuse would report a *wrong* path, worse
    than none. Owner decided this was Codex's call (has root).
-7. **Optional, owner's call** — un-ignore `rules/custom/*.ggr` now that the
-   repo is private, so locally authored detection rules survive a machine
-   wipe. Not done: its README documents ignoring them as intentional.
+9. **Telemetry counters to sanity-check** — see the observations in the
+   "Live Fedora install verified" entry: file `buffer_full=384794`, network
+   `unsupported_family=5509`, detection `unavailable=32276786`,
+   enrichment `proc_rejected=4148` of 4997 attempts.
+10. **Optional, owner's call** — un-ignore `rules/custom/*.ggr` now that the
+    repo is private, so locally authored detection rules survive a machine
+    wipe. Not done: its README documents ignoring them as intentional.
 
 ---
 

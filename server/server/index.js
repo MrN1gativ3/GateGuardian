@@ -11,7 +11,7 @@
 
 import Fastify from "fastify";
 import fastifyCookie from "@fastify/cookie";
-import { createReadStream, existsSync, statSync } from "node:fs";
+import { createReadStream, existsSync, realpathSync, statSync } from "node:fs";
 import { dirname, extname, join, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -186,7 +186,24 @@ export function initialAdminPassword(env = process.env) {
 
 // --- bootstrap --------------------------------------------------------------
 
-const isMain = process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1];
+// True when this file is the entry point (node server/index.js).
+//
+// Compare *resolved* paths: the systemd unit launches
+// /opt/gateguardian/current/server/server/index.js, where `current` is a
+// symlink to the active release. Node reports import.meta.url as the real
+// path, so a plain string comparison against argv[1] never matches and the
+// server silently exits without listening.
+export function isEntryFor(argvPath, selfPath) {
+  if (!argvPath) return false;
+  if (argvPath === selfPath) return true;
+  try {
+    return realpathSync(argvPath) === realpathSync(selfPath);
+  } catch {
+    return false;
+  }
+}
+
+const isMain = isEntryFor(process.argv[1], fileURLToPath(import.meta.url));
 async function start() {
   const { app, db } = buildServer();
   try {

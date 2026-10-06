@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import test from "node:test";
 
+import { hashPassword } from "./auth.js";
 import { buildServer } from "./index.js";
 
 
@@ -123,6 +124,92 @@ test("monotonic alert identity includes the host boot", async () => {
     assert.equal(response.json().accepted, 1);
   }
   assert.equal(db.prepare("SELECT COUNT(*) AS n FROM alerts").get().n, 2);
+  await app.close();
+  db.close();
+});
+
+// The dashboard has to answer "what actually ran" without anyone returning to
+// the host, so the forensic fields alerts.c emits must survive ingest and come
+// back out of both list and detail.
+test("forensic fields reach the dashboard", async () => {
+  const { app, db } = buildServer({ dbPath: ":memory:", logger: false });
+  const secret = "forensic-secret";
+  db.prepare(
+    "INSERT INTO agent_tokens (token_id, hash, name, created_at) VALUES (?, ?, ?, ?)"
+  ).run("forensic", createHash("sha256").update(secret).digest("hex"), "forensic", Date.now());
+  db.prepare(
+    "INSERT INTO users (username, password_hash, role, created_at) VALUES (?, ?, 'admin', ?)"
+  ).run("admin", hashPassword("correct-password"), Date.now());
+
+  const ingested = await app.inject({
+    method: "POST", url: "/api/v1/ingest/alerts",
+    headers: { authorization: `Bearer forensic.${secret}` },
+    payload: {
+      host_id: "forensic-host", boot_id: "boot-1",
+      alerts: [{
+        rule_id: "GGR-PROC-0003", RULE: "TEMP_EXECUTION", SEVERITY: "high",
+        CONFIDENCE: "high", SOURCE: "process", OPERATION: "exec",
+        OUTCOME: "success", COMM: "payload",
+        EVENT_ID: "evt-1", MONOTONIC_NS: "999",
+        TGID: "4242", PROCESS_START_NS: "123",
+        COMMAND_LINE: "/tmp/payload --stage2 http://10.0.0.5/x",
+        ARGS_TRUNCATED: "0",
+        PROCESS_PATH: "/tmp/payload",
+        PROCESS_EXE: "/tmp/payload",
+        PARENT_COMM: "bash", PARENT_PATH: "/bin/bash",
+        USER: "root", UID: "0", GID: "0", EUID: "0",
+        INDICATOR: "unlinked-exec",
+        FILE: "/etc/crontab", FILE_MODE: "420", FILE_OWNER: "root",
+        NETWORK_PROTOCOL: "tcp", DST_IP: "10.0.0.5", DST_PORT: "443",
+      }],
+    },
+  });
+  assert.equal(ingested.statusCode, 200);
+  assert.equal(ingested.json().accepted, 1);
+
+  const login = await app.inject({
+    method: "POST", url: "/api/auth/login",
+    payload: { username: "admin", password: "correct-password" },
+  });
+  assert.equal(login.statusCode, 200);
+  const cookie = login.headers["set-cookie"].split(";", 1)[0];
+
+  // The list must preview what the alert was about, not just name the rule.
+  const list = await app.inject({ method: "GET", url: "/api/alerts", headers: { cookie } });
+  assert.equal(list.statusCode, 200);
+  const row = list.json().alerts[0];
+  assert.equal(row.preview, "/tmp/payload --stage2 http://10.0.0.5/x");
+  assert.equal(row.comm, "payload");
+
+  // The detail must round-trip every field the sensor attached.
+  const detail = await app.inject({
+    method: "GET", url: `/api/alerts/${row.id}`, headers: { cookie },
+  });
+  assert.equal(detail.statusCode, 200);
+  const f = detail.json().fields;
+  assert.equal(f.COMMAND_LINE, "/tmp/payload --stage2 http://10.0.0.5/x");
+  assert.equal(f.ARGS_TRUNCATED, "0");
+  assert.equal(f.PROCESS_PATH, "/tmp/payload");
+  assert.equal(f.PROCESS_EXE, "/tmp/payload");
+  assert.equal(f.PARENT_COMM, "bash");
+  assert.equal(f.PARENT_PATH, "/bin/bash");
+  assert.equal(f.USER, "root");
+  assert.equal(f.UID, "0");
+  assert.equal(f.INDICATOR, "unlinked-exec");
+  assert.equal(f.FILE, "/etc/crontab");
+  assert.equal(f.FILE_MODE, "420");
+  assert.equal(f.FILE_OWNER, "root");
+  assert.equal(f.NETWORK_PROTOCOL, "tcp");
+  assert.equal(f.DST_IP, "10.0.0.5");
+  assert.equal(f.DST_PORT, "443");
+
+  // Search must reach into the captured fields, not only the rule name.
+  const search = await app.inject({
+    method: "GET", url: "/api/alerts?q=stage2", headers: { cookie },
+  });
+  assert.equal(search.statusCode, 200);
+  assert.equal(search.json().total, 1);
+
   await app.close();
   db.close();
 });

@@ -64,6 +64,22 @@ export default function AlertDetail() {
   if (error && !alert) return <div className="p-6"><ErrorNote>{error}</ErrorNote></div>;
   if (!alert) return <Spinner />;
 
+  const fields = alert.fields || {};
+  const has = (keys) => keys.some((k) => fields[k] !== undefined && fields[k] !== "");
+  const PROCESS_KEYS = [
+    "PROCESS_PATH", "PROCESS_EXE", "PROCESS_EXE_NAME", "PARENT_COMM",
+    "PARENT_PATH", "USER", "UID", "GID", "EUID", "INDICATOR",
+  ];
+  const FILE_KEYS = [
+    "FILE", "FILE_DIR", "FILE_NAME", "FILE_OWNER", "FILE_TYPE",
+    "FILE_MODE", "FILE_EXECUTABLE", "LINK_TARGET",
+  ];
+  const NETWORK_KEYS = ["NETWORK_PROTOCOL", "SRC_IP", "SRC_PORT", "DST_IP", "DST_PORT"];
+  const RENDERED = new Set([
+    "COMMAND_LINE", "ARGS_TRUNCATED", ...PROCESS_KEYS, ...FILE_KEYS, ...NETWORK_KEYS,
+  ]);
+  const extra = Object.entries(fields).filter(([k]) => !RENDERED.has(k));
+
   return (
     <div className="space-y-4 p-6">
       {/* Header */}
@@ -99,6 +115,37 @@ export default function AlertDetail() {
       <div className="grid gap-4 lg:grid-cols-3">
         {/* Main column */}
         <div className="space-y-4 lg:col-span-2">
+          {/* The question every triage starts with */}
+          <Panel
+            title="Command line"
+            subtitle="captured from the kernel argument area at exec"
+          >
+            {fields.COMMAND_LINE ? (
+              <div className="px-4 py-3">
+                <pre className="overflow-x-auto whitespace-pre-wrap break-all rounded-md border border-surface-700 bg-surface-950 p-3 font-mono text-sm leading-relaxed text-brand-300">
+{fields.COMMAND_LINE}
+                </pre>
+                <div className="mt-2 flex items-center justify-between gap-3">
+                  <span className="text-xs text-zinc-500">
+                    {fields.ARGS_TRUNCATED === undefined
+                      ? "argument area as recorded by the sensor"
+                      : String(fields.ARGS_TRUNCATED) === "1"
+                        ? "arguments were truncated — the line may be incomplete"
+                        : "complete argument list"}
+                  </span>
+                  <CopyButton text={String(fields.COMMAND_LINE)} />
+                </div>
+              </div>
+            ) : (
+              <div className="px-4 py-3 text-sm text-zinc-500">
+                Not captured on this alert.{" "}
+                {alert.source
+                  ? `${alert.source} events do not carry argv, or the argument area could not be read.`
+                  : "The sensor recorded no argument area for this event."}
+              </div>
+            )}
+          </Panel>
+
           {/* What happened */}
           <Panel title="Detection">
             <dl className="grid grid-cols-2 gap-x-6 gap-y-3 px-4 py-3 text-sm sm:grid-cols-3">
@@ -117,6 +164,69 @@ export default function AlertDetail() {
               <Field label="Timestamp (ns)" value={alert.monotonic_ns || "—"} mono />
             </dl>
           </Panel>
+
+          {/* Process that caused it */}
+          {has(PROCESS_KEYS) && (
+            <Panel title="Process" subtitle="executing image and its ancestry">
+              <dl className="grid grid-cols-2 gap-x-6 gap-y-3 px-4 py-3 text-sm sm:grid-cols-3">
+                <Field
+                  label="Executable"
+                  value={fields.PROCESS_EXE || fields.PROCESS_PATH || "—"}
+                  mono
+                />
+                <Field label="Image name" value={fields.PROCESS_EXE_NAME || "—"} mono />
+                <Field label="Parent" value={fields.PARENT_COMM || "—"} mono />
+                <Field label="Parent path" value={fields.PARENT_PATH || "—"} mono />
+                <Field label="User" value={fields.USER || "—"} />
+                <Field
+                  label="UID / GID / EUID"
+                  value={join3(fields.UID, fields.GID, fields.EUID)}
+                  mono
+                />
+                {fields.INDICATOR && <Field label="Indicator" value={fields.INDICATOR} mono />}
+              </dl>
+            </Panel>
+          )}
+
+          {/* File that was read, written, renamed or executed */}
+          {has(FILE_KEYS) && (
+            <Panel title="File" subtitle="object this event acted on">
+              <dl className="grid grid-cols-2 gap-x-6 gap-y-3 px-4 py-3 text-sm sm:grid-cols-3">
+                <Field label="Path" value={fields.FILE || "—"} mono />
+                <Field label="Directory" value={fields.FILE_DIR || "—"} mono />
+                <Field label="Name" value={fields.FILE_NAME || "—"} mono />
+                <Field label="Owner" value={fields.FILE_OWNER || "—"} />
+                <Field label="Type" value={fields.FILE_TYPE || "—"} />
+                <Field label="Mode" value={octalMode(fields.FILE_MODE)} mono />
+                <Field
+                  label="Executable"
+                  value={
+                    fields.FILE_EXECUTABLE === undefined
+                      ? "—"
+                      : String(fields.FILE_EXECUTABLE) === "1"
+                        ? "yes"
+                        : "no"
+                  }
+                />
+                <Field label="Link target" value={fields.LINK_TARGET || "—"} mono />
+              </dl>
+            </Panel>
+          )}
+
+          {/* Network endpoint involved */}
+          {has(NETWORK_KEYS) && (
+            <Panel title="Network" subtitle="connection this event observed">
+              <dl className="grid grid-cols-2 gap-x-6 gap-y-3 px-4 py-3 text-sm sm:grid-cols-3">
+                <Field label="Protocol" value={fields.NETWORK_PROTOCOL || "—"} mono />
+                <Field label="Source" value={addrPort(fields.SRC_IP, fields.SRC_PORT)} mono />
+                <Field
+                  label="Destination"
+                  value={addrPort(fields.DST_IP, fields.DST_PORT)}
+                  mono
+                />
+              </dl>
+            </Panel>
+          )}
 
           {/* Sequence timeline */}
           <Panel
@@ -165,13 +275,40 @@ export default function AlertDetail() {
             <div className="border-t border-surface-700 px-4 py-2.5">
               <details>
                 <summary className="cursor-pointer text-xs text-zinc-500 hover:text-zinc-300">
-                  Raw record + all parsed fields
+                  Raw record as received
                 </summary>
                 <pre className="mt-2 max-h-64 overflow-auto whitespace-pre-wrap rounded bg-surface-950 p-3 font-mono text-xs leading-relaxed text-zinc-400">
-                  {alert.raw || JSON.stringify(alert.fields, null, 2)}
+                  {alert.raw || "(no raw record stored)"}
                 </pre>
               </details>
             </div>
+          </Panel>
+
+          {/* Everything else the sensor attached — nothing is hidden */}
+          <Panel
+            title="Additional captured fields"
+            subtitle={`${extra.length} field(s) recorded but not shown above`}
+          >
+            {extra.length === 0 ? (
+              <div className="px-4 py-3 text-sm text-zinc-500">
+                No further fields were captured on this alert.
+              </div>
+            ) : (
+              <table className="w-full">
+                <tbody className="divide-y divide-surface-700/70">
+                  {extra.map(([k, v]) => (
+                    <tr key={k} className="align-top">
+                      <td className="w-56 px-4 py-1.5 text-xs font-medium uppercase tracking-wide text-zinc-500">
+                        {humanize(k)}
+                      </td>
+                      <td className="break-all px-4 py-1.5 font-mono text-xs text-zinc-300">
+                        {formatValue(v)}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
           </Panel>
 
           {/* Related activity */}
@@ -361,4 +498,55 @@ function UserOptions() {
       {u.username} ({u.role})
     </option>
   ));
+}
+
+function CopyButton({ text }) {
+  const [copied, setCopied] = useState(false);
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1500);
+    } catch {
+      /* Clipboard unavailable outside a secure context; the text stays selectable. */
+    }
+  };
+  return (
+    <button
+      type="button"
+      onClick={copy}
+      className="shrink-0 rounded border border-surface-600 px-2 py-1 text-xs text-zinc-400 hover:bg-surface-700 hover:text-zinc-200"
+    >
+      {copied ? "Copied" : "Copy"}
+    </button>
+  );
+}
+
+function humanize(key) {
+  return key.replace(/_/g, " ").toLowerCase();
+}
+
+function formatValue(value) {
+  if (value === null || value === undefined || value === "") return "—";
+  if (typeof value === "object") return JSON.stringify(value);
+  return String(value);
+}
+
+/* The sensor emits mode in decimal; analysts read permissions in octal. */
+function octalMode(mode) {
+  const n = Number(mode);
+  if (!Number.isFinite(n)) return mode ? String(mode) : "—";
+  return n.toString(8).padStart(4, "0");
+}
+
+function addrPort(ip, port) {
+  if (ip && port !== undefined && port !== "") return `${ip}:${port}`;
+  if (ip) return String(ip);
+  if (port !== undefined && port !== "") return String(port);
+  return "—";
+}
+
+function join3(a, b, c) {
+  const parts = [a, b, c].filter((v) => v !== undefined && v !== null && v !== "");
+  return parts.length ? parts.join(" / ") : "—";
 }

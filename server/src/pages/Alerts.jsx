@@ -230,8 +230,16 @@ export default function Alerts() {
                       </Link>
                       <span className="font-mono text-xs text-zinc-500">{a.rule_id}</span>
                     </td>
-                    <td className="px-2 py-2.5">
+                    <td className="max-w-md px-2 py-2.5">
                       <div className="font-mono text-xs text-zinc-300">{a.comm || "—"}</div>
+                      {a.preview && (
+                        <div
+                          className="truncate font-mono text-xs text-brand-400/90"
+                          title={a.preview}
+                        >
+                          {a.preview}
+                        </div>
+                      )}
                       <div className="text-xs text-zinc-600">
                         {a.source} · {a.operation || "—"}
                       </div>

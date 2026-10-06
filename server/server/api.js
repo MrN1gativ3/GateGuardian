@@ -126,10 +126,13 @@ export function registerApiRoutes(app, db) {
       params.push(String(q.host_id));
     }
     if (q.q) {
-      // Search rule id/name, process, operation, host.
-      where.push("(rule_id LIKE ? OR rule_name LIKE ? OR comm LIKE ? OR hostname LIKE ? OR operation LIKE ?)");
+      // Search rule id/name, process, operation, host, and the captured
+      // forensic fields, so an analyst can find "curl" or "/tmp/" directly.
+      where.push(
+        "(rule_id LIKE ? OR rule_name LIKE ? OR comm LIKE ? OR hostname LIKE ? OR operation LIKE ? OR fields LIKE ?)"
+      );
       const like = `%${String(q.q).slice(0, 200)}%`;
-      params.push(like, like, like, like, like);
+      params.push(like, like, like, like, like, like);
     }
     if (q.from) {
       where.push("ts >= ?");
@@ -146,12 +149,21 @@ export function registerApiRoutes(app, db) {
       .prepare(
         `SELECT id, ts, received_at, host_id, hostname, rule_id, rule_name, severity,
                 confidence, source, operation, outcome, comm, status, classification,
-                assignee_id, action_block, tgid, process_start_ns
+                assignee_id, action_block, tgid, process_start_ns, fields
          FROM alerts ${clause} ORDER BY ts DESC LIMIT ? OFFSET ?`
       )
       .all(...params, limit, offset);
 
-    return { total, limit, offset, alerts: rows };
+    // A one-line preview of what the alert was actually about, so the list
+    // answers "what ran" without opening every row.
+    const alerts = rows.map((row) => {
+      const f = parseJson(row.fields, {});
+      const preview =
+        f.COMMAND_LINE || f.FILE || f.DST_IP || f.PROCESS_PATH || f.NETWORK_ADDRESS || "";
+      return { ...row, fields: undefined, preview };
+    });
+
+    return { total, limit, offset, alerts };
   });
 
   app.get("/api/alerts/:id", async (req, reply) => {

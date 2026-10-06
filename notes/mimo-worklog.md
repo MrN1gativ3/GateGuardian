@@ -161,8 +161,11 @@ Checked after the owner executed the uninstaller:
 | Journal, last 1000 lines | 0 matches for "gateguardian" |
 | BPF programs in kernel | 0 matching |
 
-**Only residue: 35 coredumps (~1.2 MB)** in `/var/lib/systemd/coredump/`,
-root-owned mode 640 so MiMo cannot delete them:
+**Residue found: 35 coredumps (~1.2 MB)** in `/var/lib/systemd/coredump/`,
+root-owned mode 640 so MiMo could not delete them — **cleared by the owner
+later the same day, re-verified: zero `gateguardian`/`gg-file-event`/
+`rule_*` dumps remain, only unrelated Discord and gnome ones.** What they
+were:
 
 - 3 from ad-hoc binaries compiled in `/tmp` on 2026-10-05 (04:48–04:56):
   `gateguardian-process-event-test`, `gateguardian-detection-test`,
@@ -178,13 +181,15 @@ Useful side-observation: the newest GateGuardian coredump is from
 produced **none** — the suites now abort only on real failure, so a passing
 run leaves no dump. A fresh coredump therefore means a test actually failed.
 
-Cleanup for the owner (leaves the unrelated Discord/gnome dumps alone):
+Command that was run (it left the unrelated Discord/gnome dumps alone):
 
 ```sh
 sudo rm -f /var/lib/systemd/coredump/core.gateguardian-* \
              /var/lib/systemd/coredump/core.gg-file-event-* \
              /var/lib/systemd/coredump/core.rule_*
 ```
+
+**Re-checked after: all 35 gone.**
 
 Also swept `/etc`, `/var`, `/opt`, `/usr/local`, `/run` for `*gateguardian*`
 — only the two coredump paths matched. The repository at
@@ -288,11 +293,11 @@ Check each entry's status — only unmarked items are untouched. Newest first.
    `/opt/gateguardian` gone, `/var/lib/gateguardian` gone, service account
    gone, port 3000 free, 0 journal matches, 0 BPF programs in kernel). See
    the verification table in the "Live Fedora install verified" entry.
-   **Left over: 35 coredumps (~1.2 MB)** in `/var/lib/systemd/coredump/`,
-   root-owned — give the owner the `sudo rm -f .../core.gateguardian-*
-   .../core.gg-file-event-* .../core.rule_*` command. Rule of thumb for the
-   future: a GateGuardian coredump means an `assert()` fired, i.e. a test
-   really failed; passing runs since 2026-10-06 17:01 produce none.
+   Coredump residue (35 dumps, ~1.2 MB in `/var/lib/systemd/coredump/`)
+   also **cleared 2026-10-07** — only unrelated Discord/gnome dumps remain.
+   Rule of thumb for the future: a GateGuardian coredump means an `assert()`
+   fired, i.e. a test really failed; passing runs since 2026-10-06 17:01
+   produce none.
 2. **F7** — `deploy/uninstall-fedora.sh --check` prints `run this
    uninstaller with sudo` and exits before the check runs, unlike
    `install-fedora.sh --check` which works unprivileged. Honour `--check`

@@ -1,6 +1,7 @@
 #ifndef GATEGUARDIAN_RULES_INTERNAL_H
 #define GATEGUARDIAN_RULES_INTERNAL_H
 #include "rules.h"
+#include "../include/ggr_exec_policy.h"
 #include <stdbool.h>
 #include <stdint.h>
 #define GG_MAX_RULES 256u
@@ -215,6 +216,7 @@ struct gg_rule_image {
     uint32_t magic, version, total_size, rule_count, step_count, node_count;
     uint32_t rules_offset, steps_offset, nodes_offset, strings_offset, strings_size;
     uint32_t warning_count;
+    uint32_t exec_policy_offset, exec_policy_count;
     uint64_t capabilities;
 };
 const struct gg_field_schema *gg_schema_find(const uint8_t *name, size_t size);

@@ -39,6 +39,7 @@ struct gg_diagnostics {
 };
 struct gg_syntax_pack;
 struct gg_rule_image;
+struct gg_exec_policy_rule;
 struct gg_pack_manifest {
     uint32_t language_version;
     const char *identifier;
@@ -69,6 +70,9 @@ int gg_rules_compile(const struct gg_syntax_pack *syntax,
 void gg_rule_image_free(struct gg_rule_image *image);
 size_t gg_rule_image_rule_count(const struct gg_rule_image *image);
 uint64_t gg_rule_image_capabilities(const struct gg_rule_image *image);
+bool gg_rule_image_has_block_actions(const struct gg_rule_image *image);
+size_t gg_rule_image_exec_policies(const struct gg_rule_image *image,
+                                   const struct gg_exec_policy_rule **policies);
 bool gg_diagnostics_have_errors(const struct gg_diagnostics *diagnostics);
 size_t gg_diagnostics_warning_count(const struct gg_diagnostics *diagnostics);
 int gg_pack_write(const char *source_name, const uint8_t *source,

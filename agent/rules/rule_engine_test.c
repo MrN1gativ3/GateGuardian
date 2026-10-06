@@ -76,7 +76,7 @@ static void test_match_or_and_exclude(void)
         " Metadata { id \"GGR-FILE-0001\"; author \"GateGuardian\"; severity high; confidence high; mitre [\"T1059.004\"]; }"
         " Match file { file.name = [\"*.sh\", \"*.py\"]; file.path = \"/tmp/*\"; operation = [\"create\", \"write\"]; }"
         " Exclude file { process.name = \"trusted\"; process.path = \"/opt/trusted\"; }"
-        " Action { alert; block; } }";
+        " Action { alert; } }";
     struct gg_rule_image *image = compile_rules(source);
     struct gg_engine engine;
     struct gg_event_view event;
@@ -87,7 +87,7 @@ static void test_match_or_and_exclude(void)
     /* Missing exclusion context cannot suppress a positive match. */
     assert(gg_engine_observe(&engine, &event, record, &matches) == 1);
     assert(matches.count == 1);
-    assert(matches.actions == (GG_ACTION_ALERT | GG_ACTION_BLOCK));
+    assert(matches.actions == GG_ACTION_ALERT);
     assert(strcmp(matches.id, "GGR-FILE-0001") == 0);
 
     file_event(&event, 40000000000ULL, "write", "/tmp/payload.sh", 21);

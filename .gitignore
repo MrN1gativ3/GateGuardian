@@ -1,7 +1,13 @@
 # Private notes / session context (never committed)
 notes/
 tests/
+!tests/
+tests/*
+!tests/ggrpack_cli.py
+!tests/process_rule_block_live.py
+!tests/agent_runner_test.py
 tools/
+build/
 
 # Build artifacts
 *.o
@@ -10,6 +16,7 @@ agent/loader/file_event_loader
 agent/loader/a.out
 agent/rules/*_test
 agent/rules/ggrcheck
+agent/rules/ggrpack
 agent/loader/*_test
 agent/rules/embedded_rules.c
 *.out

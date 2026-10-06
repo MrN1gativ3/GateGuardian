@@ -455,14 +455,19 @@ const struct gg_rule_image *gg_rule_image_map(int sealed_fd, size_t sealed_size)
         image->rules_offset < sizeof(*image) ||
         image->rules_offset > image->steps_offset ||
         image->steps_offset > image->nodes_offset ||
-        image->nodes_offset > image->strings_offset ||
+        image->nodes_offset > image->exec_policy_offset ||
+        image->exec_policy_offset > image->strings_offset ||
         image->strings_offset > sealed_size ||
         image->rule_count > (image->steps_offset - image->rules_offset) /
                             sizeof(struct gg_compiled_rule) ||
         image->step_count > (image->nodes_offset - image->steps_offset) /
                             sizeof(struct gg_compiled_step) ||
-        image->node_count > (image->strings_offset - image->nodes_offset) /
+        image->node_count > (image->exec_policy_offset - image->nodes_offset) /
                             sizeof(struct gg_compiled_expression) ||
+        image->exec_policy_count > GG_EXEC_POLICY_MAX_RULES ||
+        image->exec_policy_count >
+            (image->strings_offset - image->exec_policy_offset) /
+            sizeof(struct gg_exec_policy_rule) ||
         image->strings_size != sealed_size - image->strings_offset) {
         munmap(mapped, sealed_size);
         errno = EBADMSG;

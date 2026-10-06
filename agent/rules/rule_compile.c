@@ -17,6 +17,8 @@ struct builder {
     size_t node_count;
     uint8_t *strings;
     size_t string_size;
+    struct gg_exec_policy_rule *exec_policies;
+    size_t exec_policy_count;
     uint64_t capabilities;
 };
 
@@ -597,26 +599,140 @@ static bool append_compiled_step(struct builder *builder,
     return true;
 }
 
-static bool block_operation_supported(enum gg_source_kind source,
-                                      const struct gg_match_syntax *block)
+static bool kernel_block_pattern_supported(const struct gg_text *text)
 {
-    size_t predicate, value;
-    for (predicate = 0; predicate < block->predicate_count; predicate++) {
-        const struct gg_predicate_syntax *item = &block->predicates[predicate];
-        if (!text_is(&item->field, "operation"))
-            continue;
-        for (value = 0; value < item->value_count; value++) {
-            const struct gg_text *operation = &item->values[value].text;
-            if (source == GG_SOURCE_PROCESS && !text_is(operation, "exec"))
+    size_t index;
+    bool wildcard = false;
+    for (index = 0; index < text->size; index++) {
+        if (text->data[index] == '\\')
+            return false;
+        if (text->data[index] == '*') {
+            if (wildcard || index + 1 != text->size)
                 return false;
-            if (source == GG_SOURCE_NETWORK &&
-                !text_is(operation, "connect") &&
-                !text_is(operation, "bind"))
-                return false;
+            wildcard = true;
         }
-        return true;
     }
-    return false;
+    return true;
+}
+
+static bool validate_block_profile(const struct gg_rule_syntax *syntax,
+                                   struct gg_diagnostics *diagnostics)
+{
+    const struct gg_match_syntax *match = &syntax->match;
+    bool has_exec = false;
+    size_t predicate, value;
+
+    if (syntax->next_count || syntax->exclude_count ||
+        match->source != GG_SOURCE_PROCESS) {
+        diagnostic(diagnostics, GG_DIAGNOSTIC_ERROR, match->location,
+                   "block currently supports standalone process exec rules without exclusions");
+        return false;
+    }
+    for (predicate = 0; predicate < match->predicate_count; predicate++) {
+        const struct gg_predicate_syntax *item = &match->predicates[predicate];
+        bool operation = text_is(&item->field, "operation");
+        if (operation) {
+            has_exec = item->value_count == 1 && !item->require_all &&
+                item->values[0].kind == GG_SYNTAX_STRING &&
+                text_is(&item->values[0].text, "exec");
+            if (!has_exec) {
+                diagnostic(diagnostics, GG_DIAGNOSTIC_ERROR, item->location,
+                           "block process operation must be exactly exec");
+                return false;
+            }
+            continue;
+        }
+        if (!text_is(&item->field, "process.name") &&
+            !text_is(&item->field, "process.path") &&
+            !text_is(&item->field, "process.user")) {
+            diagnostic(diagnostics, GG_DIAGNOSTIC_ERROR, item->location,
+                       "attribute is unavailable to the process exec block hook");
+            return false;
+        }
+        if (item->value_count > GG_EXEC_POLICY_MAX_VALUES) {
+            diagnostic(diagnostics, GG_DIAGNOSTIC_ERROR, item->location,
+                       "block attribute exceeds the kernel value limit");
+            return false;
+        }
+        for (value = 0; value < item->value_count; value++) {
+            if (item->values[value].kind != GG_SYNTAX_STRING ||
+                !kernel_block_pattern_supported(&item->values[value].text) ||
+                item->values[value].text.size > GG_EXEC_POLICY_PATTERN_SIZE) {
+                diagnostic(diagnostics, GG_DIAGNOSTIC_ERROR,
+                           item->values[value].location,
+                           "block strings support exact values or one trailing wildcard");
+                return false;
+            }
+            if (text_is(&item->field, "process.user") &&
+                !getpwnam((const char *)item->values[value].text.data)) {
+                diagnostic(diagnostics, GG_DIAGNOSTIC_ERROR,
+                           item->values[value].location,
+                           "block user must exist on this host");
+                return false;
+            }
+        }
+    }
+    if (!has_exec) {
+        diagnostic(diagnostics, GG_DIAGNOSTIC_ERROR, match->location,
+                   "block process rule requires operation = \"exec\"");
+        return false;
+    }
+    return true;
+}
+
+static void copy_policy_pattern(struct gg_exec_policy_pattern *destination,
+                                const struct gg_text *source)
+{
+    size_t size = source->size;
+    if (size && source->data[size - 1] == '*') {
+        destination->prefix = 1;
+        size--;
+    }
+    destination->size = (unsigned short)size;
+    memcpy(destination->value, source->data, size);
+}
+
+static bool append_exec_policy(struct builder *builder,
+                               const struct gg_rule_syntax *syntax,
+                               struct gg_diagnostics *diagnostics)
+{
+    struct gg_exec_policy_rule *policies, *policy;
+    size_t predicate, value;
+    if (!(syntax->actions & GG_ACTION_BLOCK))
+        return true;
+    if (builder->exec_policy_count >= GG_EXEC_POLICY_MAX_RULES) {
+        diagnostic(diagnostics, GG_DIAGNOSTIC_ERROR, syntax->location,
+                   "rule pack exceeds the kernel block rule limit");
+        return false;
+    }
+    policies = realloc(builder->exec_policies,
+        (builder->exec_policy_count + 1) * sizeof(*policies));
+    if (!policies)
+        return false;
+    builder->exec_policies = policies;
+    policy = &policies[builder->exec_policy_count++];
+    memset(policy, 0, sizeof(*policy));
+    for (predicate = 0; predicate < syntax->match.predicate_count; predicate++) {
+        const struct gg_predicate_syntax *item =
+            &syntax->match.predicates[predicate];
+        if (text_is(&item->field, "process.name")) {
+            policy->name_count = (unsigned char)item->value_count;
+            for (value = 0; value < item->value_count; value++)
+                copy_policy_pattern(&policy->names[value],
+                                    &item->values[value].text);
+        } else if (text_is(&item->field, "process.path")) {
+            policy->path_count = (unsigned char)item->value_count;
+            for (value = 0; value < item->value_count; value++)
+                copy_policy_pattern(&policy->paths[value],
+                                    &item->values[value].text);
+        } else if (text_is(&item->field, "process.user")) {
+            policy->user_count = (unsigned char)item->value_count;
+            for (value = 0; value < item->value_count; value++)
+                policy->users[value] = (unsigned int)getpwnam(
+                    (const char *)item->values[value].text.data)->pw_uid;
+        }
+    }
+    return true;
 }
 
 static bool compile_rule(struct builder *builder,
@@ -624,8 +740,6 @@ static bool compile_rule(struct builder *builder,
                          struct gg_diagnostics *diagnostics)
 {
     struct gg_compiled_rule *rules, *rule;
-    const struct gg_match_syntax *final_stage = syntax->next_count ?
-        &syntax->next[syntax->next_count - 1] : &syntax->match;
     size_t index;
     if (!syntax->author.size || !valid_utf8(&syntax->author) ||
         !valid_rule_id(&syntax->metadata_id)) {
@@ -641,11 +755,10 @@ static bool compile_rule(struct builder *builder,
         }
     }
     if ((syntax->actions & GG_ACTION_BLOCK) &&
-        !block_operation_supported(final_stage->source, final_stage)) {
-        diagnostic(diagnostics, GG_DIAGNOSTIC_ERROR, final_stage->location,
-                   "final operation has no synchronous block support");
+        !validate_block_profile(syntax, diagnostics))
         return false;
-    }
+    if (!append_exec_policy(builder, syntax, diagnostics))
+        return false;
     for (index = 0; index < syntax->exclude_count; index++) {
         size_t stage;
         bool used = syntax->excludes[index].source == syntax->match.source;
@@ -695,6 +808,7 @@ static void free_builder(struct builder *builder)
     free(builder->steps);
     free(builder->nodes);
     free(builder->strings);
+    free(builder->exec_policies);
 }
 
 static size_t align_size(size_t value, size_t alignment)
@@ -710,8 +824,10 @@ static struct gg_rule_image *finish_image(struct builder *builder,
         builder->rule_count * sizeof(*builder->rules), 8);
     size_t nodes_offset = align_size(steps_offset +
         builder->step_count * sizeof(*builder->steps), 8);
-    size_t strings_offset = align_size(nodes_offset +
+    size_t policies_offset = align_size(nodes_offset +
         builder->node_count * sizeof(*builder->nodes), 8);
+    size_t strings_offset = align_size(policies_offset +
+        builder->exec_policy_count * sizeof(*builder->exec_policies), 8);
     size_t total = strings_offset + builder->string_size;
     struct gg_rule_image *image;
     size_t index;
@@ -732,6 +848,8 @@ static struct gg_rule_image *finish_image(struct builder *builder,
     image->strings_offset = (uint32_t)strings_offset;
     image->strings_size = (uint32_t)builder->string_size;
     image->warning_count = (uint32_t)warning_count;
+    image->exec_policy_offset = (uint32_t)policies_offset;
+    image->exec_policy_count = (uint32_t)builder->exec_policy_count;
     image->capabilities = builder->capabilities;
     for (index = 0; index < builder->rule_count; index++) {
         struct gg_compiled_rule *rule = &builder->rules[index];
@@ -748,6 +866,8 @@ static struct gg_rule_image *finish_image(struct builder *builder,
            builder->step_count * sizeof(*builder->steps));
     memcpy((uint8_t *)image + nodes_offset, builder->nodes,
            builder->node_count * sizeof(*builder->nodes));
+    memcpy((uint8_t *)image + policies_offset, builder->exec_policies,
+           builder->exec_policy_count * sizeof(*builder->exec_policies));
     memcpy((uint8_t *)image + strings_offset, builder->strings,
            builder->string_size);
     return image;
@@ -815,4 +935,30 @@ size_t gg_rule_image_rule_count(const struct gg_rule_image *image)
 uint64_t gg_rule_image_capabilities(const struct gg_rule_image *image)
 {
     return image ? image->capabilities : 0;
+}
+
+bool gg_rule_image_has_block_actions(const struct gg_rule_image *image)
+{
+    const struct gg_compiled_rule *rules;
+    size_t index;
+
+    if (!image || image->magic != GG_RULE_IMAGE_MAGIC)
+        return false;
+    rules = (const void *)((const uint8_t *)image + image->rules_offset);
+    for (index = 0; index < image->rule_count; index++)
+        if (rules[index].actions & GG_ACTION_BLOCK)
+            return true;
+    return false;
+}
+
+size_t gg_rule_image_exec_policies(const struct gg_rule_image *image,
+                                   const struct gg_exec_policy_rule **policies)
+{
+    if (policies)
+        *policies = NULL;
+    if (!image || image->magic != GG_RULE_IMAGE_MAGIC || !policies)
+        return 0;
+    *policies = (const void *)((const uint8_t *)image +
+                              image->exec_policy_offset);
+    return image->exec_policy_count;
 }

@@ -2,12 +2,13 @@
 
 #include <errno.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <unistd.h>
 #include <openssl/evp.h>
 
-int gg_rule_runtime_init(struct gg_rule_runtime *runtime,
-                         const uint8_t *source, size_t source_size,
-                         struct gg_diagnostics *diagnostics)
+static int init_source(struct gg_rule_runtime *runtime, const char *source_name,
+                       const uint8_t *source, size_t source_size,
+                       struct gg_diagnostics *diagnostics)
 {
     struct gg_syntax_pack *syntax = NULL;
     struct gg_rule_image *compiled = NULL;
@@ -24,7 +25,7 @@ int gg_rule_runtime_init(struct gg_rule_runtime *runtime,
         result = -EIO;
         goto fail;
     }
-    result = gg_rules_parse("embedded-rules.ggr", source, source_size,
+    result = gg_rules_parse(source_name, source, source_size,
                             &syntax, diagnostics);
     if (!result)
         result = gg_rules_compile(syntax, &compiled, diagnostics);
@@ -37,7 +38,8 @@ int gg_rule_runtime_init(struct gg_rule_runtime *runtime,
         goto fail;
     runtime->image = gg_rule_image_map(runtime->image_fd,
                                        runtime->image_size);
-    if (!runtime->image) {
+    if (runtime->image == MAP_FAILED) {
+        runtime->image = NULL;
         result = -EINVAL;
         goto fail;
     }
@@ -48,6 +50,39 @@ int gg_rule_runtime_init(struct gg_rule_runtime *runtime,
 
 fail:
     gg_rule_runtime_destroy(runtime);
+    return result;
+}
+
+int gg_rule_runtime_init(struct gg_rule_runtime *runtime,
+                         const uint8_t *source, size_t source_size,
+                         struct gg_diagnostics *diagnostics)
+{
+    return init_source(runtime, "embedded-rules.ggr", source, source_size,
+                       diagnostics);
+}
+
+int gg_rule_runtime_init_verified(
+    struct gg_rule_runtime *runtime, int pack_fd,
+    const uint8_t public_key[GG_PUBLIC_KEY_SIZE], uint64_t minimum_revision,
+    struct gg_diagnostics *diagnostics)
+{
+    struct gg_verified_source verified = {0};
+    int result;
+    if (!runtime || !public_key || !diagnostics)
+        return -EINVAL;
+    memset(runtime, 0, sizeof(*runtime));
+    runtime->image_fd = -1;
+    result = gg_pack_verify_fd(pack_fd, public_key, minimum_revision,
+                               &verified, diagnostics);
+    if (!result)
+        result = init_source(runtime, verified.source_name, verified.source,
+                             verified.source_size, diagnostics);
+    if (!result) {
+        runtime->revision = verified.revision;
+        memcpy(runtime->source_hash, verified.content_hash,
+               sizeof(runtime->source_hash));
+    }
+    gg_verified_source_free(&verified);
     return result;
 }
 

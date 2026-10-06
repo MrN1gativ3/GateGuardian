@@ -76,4 +76,7 @@ void emit_rule_match(const struct gg_rule_match *match, void *context)
         printf(" EVIDENCE_%zu=[%u:%u]", step + 1,
                match->conditions[step].line, match->conditions[step].column);
     putchar('\n');
+    /* Alerts must reach a local forwarder immediately even while ordinary
+     * high-volume telemetry remains block-buffered. */
+    fflush(stdout);
 }

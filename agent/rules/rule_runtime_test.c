@@ -1,8 +1,26 @@
 #include "rule_runtime.h"
 
 #include <assert.h>
+#include <fcntl.h>
+#include <openssl/evp.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static void make_keys(uint8_t public_key[GG_PUBLIC_KEY_SIZE],
+                      uint8_t secret_key[GG_SECRET_KEY_SIZE])
+{
+    EVP_PKEY_CTX *context = EVP_PKEY_CTX_new_id(EVP_PKEY_ED25519, NULL);
+    EVP_PKEY *key = NULL;
+    size_t public_size = GG_PUBLIC_KEY_SIZE, secret_size = GG_SECRET_KEY_SIZE;
+    assert(context && EVP_PKEY_keygen_init(context) == 1);
+    assert(EVP_PKEY_keygen(context, &key) == 1);
+    assert(EVP_PKEY_get_raw_public_key(key, public_key, &public_size) == 1);
+    assert(EVP_PKEY_get_raw_private_key(key, secret_key, &secret_size) == 1);
+    EVP_PKEY_free(key);
+    EVP_PKEY_CTX_free(context);
+}
 
 static void count_match(const struct gg_rule_match *match, void *opaque)
 {
@@ -37,6 +55,26 @@ int main(void)
     assert(runtime.image != NULL);
     assert(runtime.source_hash[0] != 0 || runtime.source_hash[1] != 0);
     gg_rule_runtime_destroy(&runtime);
+
+    uint8_t public_key[GG_PUBLIC_KEY_SIZE], secret_key[GG_SECRET_KEY_SIZE];
+    struct gg_pack_manifest manifest = {
+        .language_version = 1, .identifier = "test-pack", .revision = 7,
+        .created = "2026-10-06", .modified = "2026-10-06",
+        .signer = "test",
+    };
+    char path[] = "/tmp/gateguardian-runtime-XXXXXX";
+    int fd = mkstemp(path);
+    assert(fd >= 0 && unlink(path) == 0 && fchmod(fd, 0600) == 0);
+    make_keys(public_key, secret_key);
+    assert(gg_pack_write("test.ggr", source, sizeof(source) - 1, &manifest,
+                         secret_key, fd, &diagnostics) == 0);
+    assert(gg_rule_runtime_init_verified(&runtime, fd, public_key, 7,
+                                         &diagnostics) == 0);
+    assert(runtime.revision == 7);
+    gg_rule_runtime_destroy(&runtime);
+    assert(gg_rule_runtime_init_verified(&runtime, fd, public_key, 8,
+                                         &diagnostics) != 0);
+    close(fd);
     puts("PASS: rule runtime compiles, seals, evaluates, and shuts down");
     return 0;
 }

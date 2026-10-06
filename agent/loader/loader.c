@@ -5,11 +5,13 @@
 #include "normalize.h"
 #include "enrichment.h"
 #include "alerts.h"
+#include "rule_files.h"
 #include "../rules/embedded_rules.h"
 #include "../rules/rule_runtime.h"
 #include <bpf/libbpf.h>
 #include <bpf/bpf.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <stdbool.h>
 #include <inttypes.h>
 #include <signal.h>
@@ -29,11 +31,14 @@ static struct enrichment_cache enrichment;
 static struct file_event_context file_context = {
     .rules = &rules,
     .enrichment = &enrichment,
+    .alerts_only = 0,
 };
 static struct network_event_context network_context = {
     .rules = &rules,
     .enrichment = &enrichment,
+    .alerts_only = 0,
 };
+static bool emit_events = true;
 
 /* Signal handlers only set a flag; cleanup runs in the normal execution path. */
 static volatile sig_atomic_t stopping;
@@ -79,6 +84,14 @@ static int memory_event_handler(struct gg_rule_runtime *runtime,
     if (normalize_memory_event(event, &normalized)) {
         fprintf(stderr, "Invalid memory event type: %u\n", event->type);
         return -EINVAL;
+    }
+    if (!emit_events) {
+        const struct process_identity *identity = enrichment_lookup(
+            &enrichment, &normalized);
+        struct gg_process_context process = {0};
+        enrichment_rule_context(&enrichment, identity, &process);
+        return runtime ? gg_rule_runtime_observe_memory(
+            runtime, event, &process, emit_rule_match, runtime) : 0;
     }
     const char *name;
     switch (event->type) {
@@ -177,6 +190,14 @@ static int process_event_handler(void *ctx, void *data, size_t len)
         return -EINVAL;
     }
     enrichment_observe_process(&enrichment, event);
+    if (!emit_events) {
+        const struct process_identity *identity = enrichment_lookup(
+            &enrichment, &normalized);
+        struct gg_process_context process = {0};
+        enrichment_rule_context(&enrichment, identity, &process);
+        return runtime ? gg_rule_runtime_observe_process(
+            runtime, event, &process, emit_rule_match, runtime) : 0;
+    }
     const char *names[] = {"FORK", "EXEC", "EXIT", "EXEC_BLOCKED", "PTRACE", "PROCESS_VM_WRITEV"};
     const char *name = event->type < sizeof(names) / sizeof(names[0]) ? names[event->type] : "UNKNOWN";
     printf("%s MONOTONIC_NS=[%" PRIu64 "] "
@@ -204,7 +225,9 @@ static int process_event_handler(void *ctx, void *data, size_t len)
                    !!(event->exec_flags & PROCESS_EXEC_ARGS_TRUNCATED));
             print_arguments(event);
         } else {
-            printf(" POLICY=[anonymous-memory-exec] POLICY_RET=[%d]", event->policy_ret);
+            /* The kernel may deny via the memory policy or a compiled GGR
+             * rule. The event ABI does not yet carry the exact source. */
+            printf(" POLICY=[execution-policy] POLICY_RET=[%d]", event->policy_ret);
         }
 
         /* Properties are useful for correlation; they are not malware verdicts. */
@@ -365,7 +388,9 @@ static void close_sensor(struct sensor *sensor)
 }
 
 static int open_sensor(struct sensor *sensor, const char *path, enum sensor_kind kind,
-                       uint32_t block_memory_exec, struct ring_buffer **rings)
+                       uint32_t block_memory_exec,
+                       const struct gg_exec_policy_rule *exec_policies,
+                       size_t exec_policy_count, struct ring_buffer **rings)
 {
     sensor->object = bpf_object__open_file(path, NULL);
     if (!sensor->object) {
@@ -374,7 +399,8 @@ static int open_sensor(struct sensor *sensor, const char *path, enum sensor_kind
     }
     if (kind == SENSOR_PROCESS) {
         struct bpf_program *policy = bpf_object__find_program_by_name(sensor->object, "enforce_exec_policy");
-        if (!policy || bpf_program__set_autoload(policy, block_memory_exec != 0)) {
+        if (!policy || bpf_program__set_autoload(
+                policy, block_memory_exec != 0 || exec_policy_count != 0)) {
             fprintf(stderr, "Cannot configure execution policy program\n");
             return -1;
         }
@@ -384,12 +410,47 @@ static int open_sensor(struct sensor *sensor, const char *path, enum sensor_kind
         return -1;
     }
     uint32_t key = 0;
-    if (kind == SENSOR_FILE || block_memory_exec) {
+    if (kind == SENSOR_FILE || block_memory_exec || exec_policy_count) {
         const char *map = kind == SENSOR_FILE ? "ignoredTgid" : "execPolicy";
         uint32_t value = kind == SENSOR_FILE ? (uint32_t)getpid() : block_memory_exec;
         int fd = bpf_object__find_map_fd_by_name(sensor->object, map);
         if (fd < 0 || bpf_map_update_elem(fd, &key, &value, BPF_ANY)) {
             fprintf(stderr, "Cannot configure %s\n", map);
+            return -1;
+        }
+        if (kind == SENSOR_PROCESS && bpf_map_freeze(fd)) {
+            fprintf(stderr, "Cannot freeze %s\n", map);
+            return -1;
+        }
+    }
+    if (kind == SENSOR_PROCESS && exec_policy_count) {
+        int rules_fd = bpf_object__find_map_fd_by_name(sensor->object,
+                                                       "ggrExecPolicies");
+        int count_fd = bpf_object__find_map_fd_by_name(sensor->object,
+                                                       "ggrExecPolicyCount");
+        int scratch_fd = bpf_object__find_map_fd_by_name(sensor->object,
+                                                         "ggrExecPolicyScratch");
+        uint32_t count = (uint32_t)exec_policy_count;
+        if (rules_fd < 0 || count_fd < 0 || scratch_fd < 0 ||
+            exec_policy_count > GG_EXEC_POLICY_MAX_RULES) {
+            fprintf(stderr, "Cannot configure GGR execution policy maps\n");
+            return -1;
+        }
+        for (uint32_t index = 0; index < count; index++) {
+            if (bpf_map_update_elem(rules_fd, &index, &exec_policies[index],
+                                    BPF_ANY)) {
+                fprintf(stderr, "Cannot load GGR execution policy rule %u\n",
+                        index);
+                return -1;
+            }
+        }
+        if (bpf_map_update_elem(count_fd, &key, &count, BPF_ANY)) {
+            fprintf(stderr, "Cannot activate GGR execution policies\n");
+            return -1;
+        }
+        if (bpf_map_freeze(rules_fd) || bpf_map_freeze(count_fd) ||
+            bpf_map_freeze(scratch_fd)) {
+            fprintf(stderr, "Cannot freeze GGR execution policy maps\n");
             return -1;
         }
     }
@@ -449,8 +510,9 @@ static const char *default_object(enum sensor_kind kind)
 static void usage(const char *program)
 {
     fprintf(stderr, "Usage: %s [--file-only | --process-only | --network-only] "
-            "[--block-memory-exec] [--file-object PATH] [--process-object PATH] "
-            "[--network-object PATH]\n", program);
+            "[--block-memory-exec] [--alerts-only] [--file-object PATH] [--process-object PATH] "
+            "[--network-object PATH] [--rule-pack PATH --rule-public-key PATH "
+            "--rule-revision-state PATH]\n", program);
 }
 
 int main(int argc, char **argv)
@@ -458,13 +520,20 @@ int main(int argc, char **argv)
     bool files = true, processes = true, network = true;
     bool selected_mode = false;
     uint32_t block_memory_exec = 0;
+    int rule_pack_fd = -1;
     const char *file_path = NULL, *process_path = NULL, *network_path = NULL;
+    const char *rule_pack_path = NULL, *rule_key_path = NULL;
+    const char *rule_state_path = NULL;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--help")) {
             usage(argv[0]);
             return 0;
         } else if (!strcmp(argv[i], "--block-memory-exec")) {
             block_memory_exec = 1;
+        } else if (!strcmp(argv[i], "--alerts-only")) {
+            emit_events = false;
+            file_context.alerts_only = 1;
+            network_context.alerts_only = 1;
         } else if (!strcmp(argv[i], "--file-only") || !strcmp(argv[i], "--process-only") ||
                    !strcmp(argv[i], "--network-only")) {
             if (selected_mode)
@@ -474,12 +543,19 @@ int main(int argc, char **argv)
             network = !strcmp(argv[i], "--network-only");
             selected_mode = true;
         } else if (!strcmp(argv[i], "--file-object") || !strcmp(argv[i], "--process-object") ||
-                   !strcmp(argv[i], "--network-object")) {
-            bool file = !strcmp(argv[i], "--file-object");
-            bool process = !strcmp(argv[i], "--process-object");
+                   !strcmp(argv[i], "--network-object") ||
+                   !strcmp(argv[i], "--rule-pack") ||
+                   !strcmp(argv[i], "--rule-public-key") ||
+                   !strcmp(argv[i], "--rule-revision-state")) {
+            const char *option = argv[i];
             if (++i == argc || argv[i][0] == '-')
                 goto invalid_arguments;
-            const char **path = file ? &file_path : process ? &process_path : &network_path;
+            const char **path = !strcmp(option, "--file-object") ? &file_path :
+                !strcmp(option, "--process-object") ? &process_path :
+                !strcmp(option, "--network-object") ? &network_path :
+                !strcmp(option, "--rule-pack") ? &rule_pack_path :
+                !strcmp(option, "--rule-public-key") ? &rule_key_path :
+                &rule_state_path;
             if (*path)
                 goto invalid_arguments;
             *path = argv[i];
@@ -488,7 +564,9 @@ int main(int argc, char **argv)
         }
     }
     if ((!processes && (block_memory_exec || process_path)) || (!files && file_path) ||
-        (!network && network_path))
+        (!network && network_path) ||
+        (!!rule_pack_path + !!rule_key_path + !!rule_state_path != 0 &&
+         !!rule_pack_path + !!rule_key_path + !!rule_state_path != 3))
         goto invalid_arguments;
 
     int result = 1;
@@ -511,9 +589,30 @@ int main(int argc, char **argv)
         goto cleanup;
     }
     struct gg_diagnostics rule_diagnostics = {0};
-    if (gg_rule_runtime_init(&rules, gg_embedded_rules,
-                             gg_embedded_rules_size, &rule_diagnostics)) {
-        fprintf(stderr, "Cannot activate embedded rules\n");
+    uint8_t rule_public_key[GG_PUBLIC_KEY_SIZE];
+    uint64_t minimum_revision = 0;
+    int rule_result;
+    if (rule_pack_path) {
+        rule_pack_fd = open(rule_pack_path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+        if (rule_pack_fd < 0 ||
+            gg_rule_key_load(rule_key_path, rule_public_key) ||
+            gg_rule_revision_load(rule_state_path, &minimum_revision)) {
+            fprintf(stderr, "Cannot open trusted rule-pack inputs\n");
+            goto cleanup;
+        }
+        rule_result = gg_rule_runtime_init_verified(
+            &rules, rule_pack_fd, rule_public_key, minimum_revision,
+            &rule_diagnostics);
+        close(rule_pack_fd);
+        rule_pack_fd = -1;
+    } else {
+        rule_result = gg_rule_runtime_init(&rules, gg_embedded_rules,
+                                           gg_embedded_rules_size,
+                                           &rule_diagnostics);
+    }
+    if (rule_result) {
+        fprintf(stderr, "Cannot activate %s rules\n",
+                rule_pack_path ? "signed" : "embedded");
         for (size_t i = 0; i < rule_diagnostics.count; i++)
             fprintf(stderr, "rules:%u:%u: %s\n",
                     rule_diagnostics.items[i].location.line,
@@ -521,28 +620,47 @@ int main(int argc, char **argv)
                     rule_diagnostics.items[i].message);
         goto cleanup;
     }
-    fprintf(stderr, "GateGuardian rules: active=%zu source=%s\n",
+    const struct gg_exec_policy_rule *exec_policies = NULL;
+    size_t exec_policy_count = gg_rule_image_exec_policies(
+        rules.image, &exec_policies);
+    if (exec_policy_count && !processes) {
+        fprintf(stderr, "Cannot activate process block rules without the process sensor\n");
+        goto cleanup;
+    }
+    fprintf(stderr, "GateGuardian rules: active=%zu source=%s revision=%" PRIu64 "\n",
             gg_rule_image_rule_count(rules.image),
-            gg_embedded_rules_name);
+            rule_pack_path ? rule_pack_path : gg_embedded_rules_name,
+            rules.revision);
     /* Keep interactive logs immediate; batch writes to files and pipes so
      * high event rates do not force a stdio flush for every record. */
     setvbuf(stdout, NULL, isatty(STDOUT_FILENO) ? _IOLBF : _IOFBF, 0);
     /* Configure maps and readers before attachment; any failure rolls back both sensors. */
     if (processes && open_sensor(&process_sensor,
                                  process_path ? process_path : default_object(SENSOR_PROCESS),
-                                 SENSOR_PROCESS, block_memory_exec, &rings))
+                                 SENSOR_PROCESS, block_memory_exec,
+                                 exec_policies, exec_policy_count, &rings))
         goto cleanup;
     if (network && open_sensor(&network_sensor,
                                network_path ? network_path : default_object(SENSOR_NETWORK),
-                               SENSOR_NETWORK, 0, &rings))
+                               SENSOR_NETWORK, 0, NULL, 0, &rings))
         goto cleanup;
     if (files && open_sensor(&file_sensor,
                              file_path ? file_path : default_object(SENSOR_FILE),
-                             SENSOR_FILE, 0, &rings))
+                             SENSOR_FILE, 0, NULL, 0, &rings))
         goto cleanup;
-    if (processes)
-        fprintf(stderr, "GateGuardian process monitor: policy=%s\n",
-                block_memory_exec ? "block-anonymous-memory-exec" : "monitor-only");
+    if (rule_pack_path && gg_rule_revision_commit(rule_state_path,
+                                                   rules.revision)) {
+        fprintf(stderr, "Cannot persist activated rule-pack revision\n");
+        goto cleanup;
+    }
+    if (processes) {
+        if (block_memory_exec || exec_policy_count)
+            fprintf(stderr,
+                    "GateGuardian process monitor: policy=blocking memory_exec=%s ggr_rules=%zu\n",
+                    block_memory_exec ? "on" : "off", exec_policy_count);
+        else
+            fprintf(stderr, "GateGuardian process monitor: policy=monitor-only\n");
+    }
     if (files)
         fprintf(stderr, "GateGuardian file monitor: attempts/checks, not completed operations\n");
     if (network)
@@ -587,6 +705,8 @@ int main(int argc, char **argv)
         result = 1;
     report_enrichment_stats();
 cleanup:
+    if (rule_pack_fd >= 0)
+        close(rule_pack_fd);
     ring_buffer__free(rings);
     close_sensor(&file_sensor);
     close_sensor(&process_sensor);

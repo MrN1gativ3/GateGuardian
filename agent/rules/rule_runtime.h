@@ -15,6 +15,10 @@ struct gg_rule_runtime {
 int gg_rule_runtime_init(struct gg_rule_runtime *runtime,
                          const uint8_t *source, size_t source_size,
                          struct gg_diagnostics *diagnostics);
+int gg_rule_runtime_init_verified(
+    struct gg_rule_runtime *runtime, int pack_fd,
+    const uint8_t public_key[GG_PUBLIC_KEY_SIZE], uint64_t minimum_revision,
+    struct gg_diagnostics *diagnostics);
 void gg_rule_runtime_destroy(struct gg_rule_runtime *runtime);
 int gg_rule_runtime_observe_file(struct gg_rule_runtime *runtime,
                                  const struct file_event *event,

@@ -23,6 +23,14 @@ int file_event_handler(void *ctx, void *data, size_t len)
         fprintf(stderr, "Invalid file event type: %u\n", event->type);
         return -EINVAL;
     }
+    if (context && context->alerts_only) {
+        const struct process_identity *identity = enrichment_lookup(
+            context->enrichment, &normalized);
+        struct gg_process_context process = {0};
+        enrichment_rule_context(context->enrichment, identity, &process);
+        return context->rules ? gg_rule_runtime_observe_file(
+            context->rules, event, &process, emit_rule_match, context->rules) : 0;
+    }
     static const char *names[] = {
         "UNKNOWN", "OPEN", "READ_CHECK", "WRITE_CHECK", "DELETE", "RENAME",
         "LINK", "SYMLINK", "CHMOD", "CHOWN", "CREATE", "MKDIR", "RMDIR", "TRUNCATE"

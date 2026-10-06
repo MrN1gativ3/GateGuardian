@@ -162,9 +162,17 @@ Action {
 }
 ```
 
-At least one unique action is required. `alert` emits a detection after the final stage. `block` requests that the synchronous kernel policy path deny the final operation. Compilation fails if the final operation has no enforcement hook. Earlier `Next` stages have already happened and cannot be retroactively blocked.
+At least one unique action is required. `alert` emits a detection after the final stage. `block` requests that a synchronous kernel policy hook deny the operation.
 
-The current compiler preserves and validates the `block` request, but dynamic rule-to-kernel policy activation is still being implemented. Until that path is complete, the loader reports `ACTION_BLOCK=[1]` as requested policy and does not claim that the operation was denied.
+The first enforcement profile is deliberately narrow: a standalone `Match process` rule with `operation = "exec"`, no `Next` or `Exclude` blocks, and optional `process.name`, `process.path`, and `process.user` predicates. Kernel strings may use exact matching or one trailing `*` for prefix matching. The compiler rejects every other blocking shape until its kernel backend exists.
+
+Execution blocking compares `process.path` and `process.name` with the kernel-resolved executable path, so relative paths, symlink aliases, scripts, and descriptor-based execution cannot change the identity used by the rule. If that identity cannot be read for a path-dependent deny rule, enforcement fails closed and records a policy read failure.
+
+The compiler converts supported block rules into a bounded policy table. The
+loader writes every rule before atomically publishing the active count to the
+process exec LSM hook. Rules outside this profile fail compilation and cannot be
+presented as active policy. After activation, the loader freezes the kernel
+policy maps against further userspace writes.
 
 ## Metadata and MITRE
 
@@ -192,7 +200,8 @@ The public types are string, integer, boolean, path, IP, enum, and homogeneous l
 - invalid IPs, ports outside `1..65535`, and invalid usernames;
 - `&&` outside `operation`, fewer than two `&&` operations, or mixed `,` and `&&`;
 - missing required blocks or metadata, duplicate IDs/names, `Next` before `Match`, and blocks after `Action`;
-- `block` where the final operation cannot be synchronously enforced.
+- `block` outside the supported standalone process-exec profile;
+- command-line, parent, non-prefix wildcard, exclusion, or `Next` predicates in a blocking rule.
 
 ## Examples
 

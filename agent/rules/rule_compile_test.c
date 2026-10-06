@@ -1,5 +1,6 @@
 #include "rules.h"
 #include "rules_internal.h"
+#include "../include/ggr_exec_policy.h"
 
 #include <assert.h>
 #include <stdio.h>
@@ -63,18 +64,74 @@ static void test_compiles_complete_rule(void)
         " Next network { network.protocol = \"tcp\";"
         " network.destination_ip = \"10.10.10.*\";"
         " network.destination_port = [443, 8080]; operation = \"connect\"; }"
-        " Action { alert; block; } }", metadata);
+        " Action { alert; } }", metadata);
     assert(written > 0 && (size_t)written < sizeof(source));
     image = compile_source(source, true);
     assert(image->rule_count == 1 && image->step_count == 3);
     assert(image->strings_size > 0 && image->node_count > 0);
     rules = (const void *)((const uint8_t *)image + image->rules_offset);
     steps = (const void *)((const uint8_t *)image + image->steps_offset);
-    assert(rules[0].actions == (GG_ACTION_ALERT | GG_ACTION_BLOCK));
+    assert(rules[0].actions == GG_ACTION_ALERT);
+    assert(!gg_rule_image_has_block_actions(image));
     assert(rules[0].metadata_id_size == strlen("GGR-TEST-0001"));
     assert(rules[0].window_ns == GG_INTERNAL_CORRELATION_WINDOW_NS);
     assert(steps[0].operation_all_mask != 0);
     gg_rule_image_free(image);
+}
+
+static void test_process_exec_block_profile(void)
+{
+    char source[8192];
+    const struct gg_exec_policy_rule *policies;
+    struct gg_rule_image *image;
+    size_t policy_count;
+    int written = snprintf(source, sizeof(source),
+        "version 1; rule BLOCK_EXEC { %s"
+        " Match process { process.name = [\"bash\", \"sh\"];"
+        " process.path = \"/tmp/*\"; process.user = \"root\";"
+        " operation = \"exec\"; } Action { alert; block; } }", metadata);
+    assert(written > 0 && (size_t)written < sizeof(source));
+    image = compile_source(source, true);
+    assert(gg_rule_image_has_block_actions(image));
+    policy_count = gg_rule_image_exec_policies(image, &policies);
+    assert(policy_count == 1);
+    assert(policies[0].name_count == 2);
+    assert(policies[0].path_count == 1 && policies[0].paths[0].prefix);
+    assert(policies[0].user_count == 1 && policies[0].users[0] == 0);
+    assert(gg_exec_policy_rule_matches(&policies[0], "bash", 4,
+                                       "/tmp/payload", 12, 0));
+    assert(!gg_exec_policy_rule_matches(&policies[0], "zsh", 3,
+                                        "/tmp/payload", 12, 0));
+    assert(!gg_exec_policy_rule_matches(&policies[0], "bash", 4,
+                                        "/usr/bin/bash", 13, 0));
+    assert(gg_exec_policy_rule_may_match_without_path(&policies[0], 0));
+    assert(!gg_exec_policy_rule_may_match_without_path(&policies[0], 1));
+    gg_rule_image_free(image);
+
+    compile_source(
+        "version 1; rule B { Metadata { id \"GGR-BLOCK-0001\"; author \"A\"; severity high; confidence high; mitre []; }"
+        " Match process { operation = \"exec\"; } Next process { operation = \"exec\"; } Action { block; } }",
+        false);
+    compile_source(
+        "version 1; rule B { Metadata { id \"GGR-BLOCK-0002\"; author \"A\"; severity high; confidence high; mitre []; }"
+        " Match process { operation = \"exec\"; } Exclude process { process.name = \"trusted\"; } Action { block; } }",
+        false);
+    compile_source(
+        "version 1; rule B { Metadata { id \"GGR-BLOCK-0003\"; author \"A\"; severity high; confidence high; mitre []; }"
+        " Match process { process.command_line = \"*curl*\"; operation = \"exec\"; } Action { block; } }",
+        false);
+    compile_source(
+        "version 1; rule B { Metadata { id \"GGR-BLOCK-0004\"; author \"A\"; severity high; confidence high; mitre []; }"
+        " Match process { process.path = \"*/payload\"; operation = \"exec\"; } Action { block; } }",
+        false);
+    compile_source(
+        "version 1; rule B { Metadata { id \"GGR-BLOCK-0005\"; author \"A\"; severity high; confidence high; mitre []; }"
+        " Match file { operation = \"write\"; } Action { block; } }",
+        false);
+    compile_source(
+        "version 1; rule B { Metadata { id \"GGR-BLOCK-0006\"; author \"A\"; severity high; confidence high; mitre []; }"
+        " Match network { operation = \"connect\"; } Action { block; } }",
+        false);
 }
 
 static void test_field_and_value_validation(void)
@@ -118,6 +175,7 @@ static void test_metadata_and_pack_validation(void)
 int main(void)
 {
     test_compiles_complete_rule();
+    test_process_exec_block_profile();
     test_field_and_value_validation();
     test_metadata_and_pack_validation();
     puts("PASS: GGR V1 schema, metadata, operations, actions, and validation");

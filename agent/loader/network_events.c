@@ -25,6 +25,14 @@ int network_event_handler(void *ctx, void *data, size_t len)
         fprintf(stderr, "Invalid network event type: %u\n", event->type);
         return -EINVAL;
     }
+    if (context && context->alerts_only) {
+        const struct process_identity *identity = enrichment_lookup(
+            context->enrichment, &normalized);
+        struct gg_process_context process = {0};
+        enrichment_rule_context(context->enrichment, identity, &process);
+        return context->rules ? gg_rule_runtime_observe_network(
+            context->rules, event, &process, emit_rule_match, context->rules) : 0;
+    }
     const char *name;
     const char *role;
     switch (event->type) {

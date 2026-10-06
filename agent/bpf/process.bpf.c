@@ -1,6 +1,7 @@
 #include "vmlinux.h"
 #include "../include/events.h"
 #include "../include/exec_policy.h"
+#include "../include/ggr_exec_policy.h"
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_tracing.h>
 #include <bpf/bpf_core_read.h>
@@ -54,6 +55,31 @@ struct {
     __type(key, __u32);
     __type(value, __u32);
 } execPolicy SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, __u32);
+} ggrExecPolicyCount SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(max_entries, GG_EXEC_POLICY_MAX_RULES);
+    __type(key, __u32);
+    __type(value, struct gg_exec_policy_rule);
+} ggrExecPolicies SEC(".maps");
+
+struct gg_exec_policy_scratch {
+    char path[4096];
+};
+
+struct {
+    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, struct gg_exec_policy_scratch);
+} ggrExecPolicyScratch SEC(".maps");
 
 static __always_inline void count_stat(__u32 key)
 {
@@ -211,6 +237,20 @@ static __always_inline void capture_filename(struct process_event *event,
     }
 }
 
+static __always_inline int capture_resolved_filename(struct process_event *event,
+                                                      struct file *file)
+{
+    if (!file)
+        return -1;
+    long bytes = bpf_d_path((struct path *)&file->f_path, event->filename,
+                            sizeof(event->filename));
+    if (bytes <= 0 || bytes >= (long)sizeof(event->filename)) {
+        event->capture_errors |= PROCESS_FILENAME_ERROR;
+        return -1;
+    }
+    return 0;
+}
+
 static __always_inline void capture_arguments(struct process_event *event,
                                               struct mm_struct *mm,
                                               struct linux_binprm *bprm)
@@ -275,10 +315,13 @@ int trace_process_exec(struct bpf_raw_tracepoint_args *ctx)
         return 0;
     /* Exec from a non-leader thread can change its thread ID to the TGID. */
     event->old_pid = (__u32)ctx->args[1];
-    capture_filename(event, bprm);
     struct mm_struct *mm = NULL;
     if (BPF_CORE_READ_INTO(&mm, task, mm))
         event->capture_errors |= PROCESS_EXECUTABLE_ERROR | PROCESS_ARGUMENT_ERROR;
+    struct file *loaded_file = NULL;
+    if (!mm || BPF_CORE_READ_INTO(&loaded_file, mm, exe_file) ||
+        capture_resolved_filename(event, loaded_file))
+        capture_filename(event, bprm);
     capture_executable(event, mm);
     capture_arguments(event, mm, bprm);
 
@@ -508,29 +551,80 @@ int BPF_PROG(enforce_exec_policy, struct linux_binprm *bprm, int ret)
 
     __u32 key = 0;
     __u32 *enabled = bpf_map_lookup_elem(&execPolicy, &key);
-    if (!enabled || !*enabled)
+    __u32 *policy_count = bpf_map_lookup_elem(&ggrExecPolicyCount, &key);
+    if ((!enabled || !*enabled) && (!policy_count || !*policy_count))
         return ret;
 
+    int decision = 0;
     struct file *file = NULL;
+    long resolved_bytes = -1;
+    int file_error = BPF_CORE_READ_INTO(&file, bprm, file);
+    if (policy_count && *policy_count) {
+        struct gg_exec_policy_scratch *scratch =
+            bpf_map_lookup_elem(&ggrExecPolicyScratch, &key);
+        if (scratch && !file_error && file)
+            resolved_bytes = bpf_d_path((struct path *)&file->f_path, scratch->path,
+                                        sizeof(scratch->path));
+        if (resolved_bytes <= 0 ||
+            resolved_bytes >= (long)sizeof(scratch->path)) {
+            count_stat(PROCESS_STAT_POLICY_READ_FAILURE);
+        }
+        {
+            int have_path = resolved_bytes > 0 &&
+                            resolved_bytes < (long)sizeof(scratch->path);
+            __u32 path_size = have_path ? (__u32)resolved_bytes - 1 : 0;
+            __u32 name_offset = 0;
+            __u32 limit = *policy_count;
+            if (limit > GG_EXEC_POLICY_MAX_RULES)
+                limit = GG_EXEC_POLICY_MAX_RULES;
+            for (__u32 i = 0; i < 4096; i++) {
+                if (!have_path)
+                    break;
+                if (i >= path_size)
+                    break;
+                if (scratch->path[i] == '/')
+                    name_offset = i + 1;
+            }
+            for (__u32 i = 0; i < GG_EXEC_POLICY_MAX_RULES; i++) {
+                if (i >= limit)
+                    break;
+                struct gg_exec_policy_rule *rule =
+                    bpf_map_lookup_elem(&ggrExecPolicies, &i);
+                __u32 uid = (__u32)bpf_get_current_uid_gid();
+                if (rule && ((have_path && gg_exec_policy_rule_matches(
+                                 rule, scratch->path + name_offset,
+                                 path_size - name_offset, scratch->path,
+                                 path_size, uid)) ||
+                             (!have_path &&
+                              gg_exec_policy_rule_may_match_without_path(rule, uid)))) {
+                    decision = -PROCESS_POLICY_EPERM;
+                    break;
+                }
+            }
+        }
+    }
+
     struct inode *inode = NULL;
     struct super_block *super = NULL;
     __u64 magic = 0;
     __u32 nlink = 0;
-    int errors = BPF_CORE_READ_INTO(&file, bprm, file);
-    if (!errors && file)
-        errors = BPF_CORE_READ_INTO(&inode, file, f_inode);
-    if (!errors && inode)
-        errors = BPF_CORE_READ_INTO(&super, inode, i_sb);
-    if (!file || !inode || !super)
-        errors = 1;
-    if (!errors) {
-        errors = BPF_CORE_READ_INTO(&magic, super, s_magic);
-        errors |= BPF_CORE_READ_INTO(&nlink, inode, i_nlink);
+    int errors = 0;
+    if (!decision && enabled && *enabled) {
+        errors = file_error;
+        if (!errors && file)
+            errors = BPF_CORE_READ_INTO(&inode, file, f_inode);
+        if (!errors && inode)
+            errors = BPF_CORE_READ_INTO(&super, inode, i_sb);
+        if (!file || !inode || !super)
+            errors = 1;
+        if (!errors) {
+            errors = BPF_CORE_READ_INTO(&magic, super, s_magic);
+            errors |= BPF_CORE_READ_INTO(&nlink, inode, i_nlink);
+        }
+        if (errors)
+            count_stat(PROCESS_STAT_POLICY_READ_FAILURE);
+        decision = process_exec_decision(*enabled, magic, nlink, ret, errors);
     }
-    if (errors)
-        count_stat(PROCESS_STAT_POLICY_READ_FAILURE);
-
-    int decision = process_exec_decision(*enabled, magic, nlink, ret, errors);
     if (!decision)
         return ret;
 
@@ -539,7 +633,15 @@ int BPF_PROG(enforce_exec_policy, struct linux_binprm *bprm, int ret)
     struct process_event *event = reserve_event(PROCESS_EXEC_BLOCKED, task);
     if (event) {
         event->policy_ret = decision;
-        capture_filename(event, bprm);
+        if (resolved_bytes > 0 &&
+            resolved_bytes < (long)sizeof(event->filename)) {
+            long copied = bpf_d_path((struct path *)&file->f_path, event->filename,
+                                     sizeof(event->filename));
+            if (copied <= 0 || copied >= (long)sizeof(event->filename))
+                event->capture_errors |= PROCESS_FILENAME_ERROR;
+        } else {
+            capture_filename(event, bprm);
+        }
         capture_file_identity(event, file);
         /* The target image is not installed: do not read the caller's argv as
          * if it belonged to the denied executable. Credentials are caller's. */

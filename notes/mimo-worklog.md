@@ -104,17 +104,37 @@ before the root gate. **Add to the F-list (F7).**
 
 ### Uninstall — owner must run it
 
-`deploy/uninstall-fedora.sh` does, in order: `systemctl disable --now` both
-units, delete `/etc/systemd/system/gateguardian-{agent,server}.service`,
-delete `/usr/local/sbin/gateguardianctl`, `daemon-reload`, `rm -rf
-/opt/gateguardian`. The dashboard database lives under
-`/opt/gateguardian/current/server/data/`, so it goes with step 5 — there is no
-separate `--purge` needed for this install.
+`deploy/uninstall-fedora.sh` requires root at line 6, **before** it parses any
+flag — hence the `--check` defect above. What it does, in order:
+`systemctl disable --now` both units, delete the two unit files from
+`/etc/systemd/system/`, delete `/usr/local/sbin/gateguardianctl`, run
+`daemon-reload`, then `rm -rf /opt/gateguardian` (73M).
+
+State found on this machine (measured, not assumed):
+
+| Path | Present? | Removed by |
+|---|---|---|
+| `/opt/gateguardian` (73M) | yes | base run |
+| `/etc/systemd/system/gateguardian-{agent,server}.service` | yes | base run |
+| `/usr/local/sbin/gateguardianctl` | yes | base run |
+| `/var/lib/gateguardian/server/` — **the live dashboard DB, mode 700, owner `gateguardian-server`** | yes | **`--purge` only** |
+| `/var/lib/gateguardian/agent/` (root, mode 700) | yes | **`--purge` only** |
+| `/etc/gateguardian` | absent | — |
+| user `gateguardian-server` (uid 963, created by the installer) | yes | **`--purge` only** |
+
+**Correction to an earlier draft of this entry:** the dashboard database is
+*not* under `/opt/gateguardian/current/server/data/`. The installer relocates
+it to `/var/lib/gateguardian/server/`, so a base run leaves the database and
+the service account behind. Testing is over, so `--purge` is the right flag.
 
 ```sh
 cd /home/mrn1gativ3/GateGuardian
-sudo ./deploy/uninstall-fedora.sh
+sudo ./deploy/uninstall-fedora.sh --purge
 ```
+
+Base run without `--purge` keeps `/var/lib/gateguardian` and the
+`gateguardian-server` user — only choose that if the 56 minutes of alert data
+is wanted for something.
 
 Nothing was removed by MiMo.
 
@@ -211,11 +231,13 @@ says local `.ggr` rules are ignored "so they do not ... expose private rules".
 Check each entry's status — only unmarked items are untouched. Newest first.
 
 1. **Run the uninstall** — the install from 2026-10-06 23:46 is still live on
-   this machine. `sudo ./deploy/uninstall-fedora.sh` (needs the owner's
-   password; MiMo has none, `sudo -n true` → "a password is required").
-   Captured before removal: `NRestarts=0` over 56 min, all three sensors
-   loaded, `rules: active=14`, zero journal warnings. Full detail in the
-   "Live Fedora install verified" entry above.
+   this machine. `sudo ./deploy/uninstall-fedora.sh --purge` (needs the
+   owner's password; MiMo has none, `sudo -n true` → "a password is
+   required"). `--purge` matters: without it the dashboard DB in
+   `/var/lib/gateguardian/server/` and the `gateguardian-server` account
+   survive. Captured before removal: `NRestarts=0` over 56 min, all three
+   sensors loaded, `rules: active=14`, zero journal warnings. Full detail in
+   the "Live Fedora install verified" entry above.
 2. **F7** — `deploy/uninstall-fedora.sh --check` prints `run this
    uninstaller with sudo` and exits before the check runs, unlike
    `install-fedora.sh --check` which works unprivileged. Honour `--check`

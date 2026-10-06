@@ -1,5 +1,3 @@
-# Private notes / session context (never committed)
-notes/
 tests/
 !tests/
 tests/*

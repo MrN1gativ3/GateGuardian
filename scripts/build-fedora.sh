@@ -129,6 +129,10 @@ install -m 0644 "$ROOT/docs/rule-language.md" "$ROOT/docs/rule-packs.md" \
   "$STAGE/docs/"
 cp -a "$ROOT/deploy/config" "$ROOT/deploy/systemd" "$STAGE/deploy/"
 install -m 0755 "$ROOT/deploy/gateguardianctl" "$STAGE/deploy/"
+# Ship the installers so the extracted bundle is self-installing:
+#   tar -xzf gateguardian-$VERSION.tar.gz && sudo ./gateguardian-$VERSION/deploy/install-fedora.sh
+install -m 0755 "$ROOT/deploy/install-fedora.sh" "$ROOT/deploy/uninstall-fedora.sh" \
+  "$STAGE/deploy/"
 
 # Production node_modules for the archive; kept out of the repo tree.
 (cd "$STAGE/server" && npm ci --omit=dev --ignore-scripts)

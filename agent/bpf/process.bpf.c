@@ -237,20 +237,6 @@ static __always_inline void capture_filename(struct process_event *event,
     }
 }
 
-static __always_inline int capture_resolved_filename(struct process_event *event,
-                                                      struct file *file)
-{
-    if (!file)
-        return -1;
-    long bytes = bpf_d_path((struct path *)&file->f_path, event->filename,
-                            sizeof(event->filename));
-    if (bytes <= 0 || bytes >= (long)sizeof(event->filename)) {
-        event->capture_errors |= PROCESS_FILENAME_ERROR;
-        return -1;
-    }
-    return 0;
-}
-
 static __always_inline void capture_arguments(struct process_event *event,
                                               struct mm_struct *mm,
                                               struct linux_binprm *bprm)
@@ -318,10 +304,11 @@ int trace_process_exec(struct bpf_raw_tracepoint_args *ctx)
     struct mm_struct *mm = NULL;
     if (BPF_CORE_READ_INTO(&mm, task, mm))
         event->capture_errors |= PROCESS_EXECUTABLE_ERROR | PROCESS_ARGUMENT_ERROR;
-    struct file *loaded_file = NULL;
-    if (!mm || BPF_CORE_READ_INTO(&loaded_file, mm, exe_file) ||
-        capture_resolved_filename(event, loaded_file))
-        capture_filename(event, bprm);
+    /* bpf_d_path is only exposed to tracing/LSM programs; calling it from
+     * raw_tp is rejected by the verifier on every kernel, which prevented the
+     * whole process sensor from loading. Use the kernel invocation name
+     * instead, which is the field process.path rules match against. */
+    capture_filename(event, bprm);
     capture_executable(event, mm);
     capture_arguments(event, mm, bprm);
 

@@ -56,10 +56,17 @@ GateGuardian is currently focused on building the core telemetry and event colle
 - GGR rule language  **✅Core complete**
   - rule validation and compilation
   - 14 default detection rules
+  - signed rule packs and rollback protection
 - Alerting  **✅Done**
 - Response  **⏳Limited**
   - optional anonymous-memory execution policy
-  - GGR kernel blocking is pending
+  - GGR process execution blocking
+- Central server and dashboard  **🚧Early prototype**
+  - agent health and alert ingest
+  - fleet and alert views
+- Ubuntu local beta  **🚧Ready for target testing**
+  - build, install, configuration, service, and removal scripts
+  - local alert forwarding and dashboard
 
 **Planned:**
 

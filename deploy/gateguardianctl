@@ -1,0 +1,27 @@
+#!/bin/sh
+set -eu
+
+case "${1:-status}" in
+  status)
+    systemctl --no-pager --full status gateguardian-agent gateguardian-server
+    ;;
+  logs)
+    exec journalctl -u gateguardian-agent -u gateguardian-server -n "${2:-100}" --no-pager
+    ;;
+  follow)
+    exec journalctl -u gateguardian-agent -u gateguardian-server -f
+    ;;
+  restart)
+    systemctl restart gateguardian-server gateguardian-agent
+    ;;
+  dashboard)
+    printf 'http://127.0.0.1:3000\n'
+    ;;
+  version)
+    cat /opt/gateguardian/current/VERSION
+    ;;
+  *)
+    echo "usage: gateguardianctl {status|logs [LINES]|follow|restart|dashboard|version}" >&2
+    exit 2
+    ;;
+esac

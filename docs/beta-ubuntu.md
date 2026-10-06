@@ -1,0 +1,77 @@
+# GateGuardian Ubuntu beta
+
+This beta is intended for a dedicated Ubuntu test machine or VM. It runs the
+file, process, and network sensors, evaluates GGR rules, forwards alerts and
+health locally, and serves the dashboard on `127.0.0.1:3000`.
+
+## Requirements
+
+- Ubuntu with a kernel that provides BTF, ring buffers, and BPF LSM support
+- x86_64 (the first beta target)
+- Clang/LLVM, GCC, make, libbpf, libelf, zlib, OpenSSL development files
+- Python 3
+- Node.js 22 or newer and npm
+- systemd
+
+Install build dependencies on Ubuntu:
+
+```sh
+sudo apt update
+sudo apt install -y build-essential clang llvm libbpf-dev libelf-dev \
+  zlib1g-dev libssl-dev bpftool python3 nodejs npm
+node --version  # must be v22 or newer
+```
+
+## Build and install
+
+```sh
+./scripts/build-beta.sh
+sudo ./deploy/install-ubuntu.sh
+```
+
+For a non-interactive install, provide the initial password without writing it
+to a project file:
+
+```sh
+sudo GG_ADMIN_PASSWORD='a-long-test-password' ./deploy/install-ubuntu.sh
+```
+
+Open `http://127.0.0.1:3000` and sign in as `admin`. The installer creates a
+unique local agent token, stores it in the root-only agent configuration, and
+starts both services.
+
+Useful commands:
+
+```sh
+sudo gateguardianctl status
+sudo gateguardianctl logs
+sudo gateguardianctl follow
+sudo gateguardianctl restart
+```
+
+Configuration is under `/etc/gateguardian`. Runtime data is under
+`/var/lib/gateguardian`. Versioned application files are under
+`/opt/gateguardian/releases`; `current` selects the active release.
+
+The beta uses embedded default rules unless all three signed-pack settings in
+`agent.env` are enabled. After changing configuration, run:
+
+```sh
+sudo systemctl restart gateguardian-agent
+```
+
+## Remove or reset
+
+```sh
+sudo ./deploy/uninstall-ubuntu.sh          # preserve configuration and data
+sudo ./deploy/uninstall-ubuntu.sh --purge  # remove everything
+```
+
+## Test boundary
+
+Use an isolated VM and keep a snapshot. This beta has verified telemetry,
+rule evaluation, process-exec blocking, signed packs, rollback protection,
+local alert ingest, and dashboard viewing. Only the initial process-exec rule
+profile and anonymous-memory execution policy enforce blocks. File and network
+rules currently alert without blocking. The root-only live suites should be run
+on the target kernel before malware testing.

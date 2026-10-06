@@ -1,0 +1,24 @@
+[Unit]
+Description=GateGuardian Linux EDR agent
+After=network.target gateguardian-server.service
+Wants=gateguardian-server.service
+
+[Service]
+Type=simple
+User=root
+Group=root
+WorkingDirectory=/opt/gateguardian/current
+EnvironmentFile=/etc/gateguardian/agent.env
+ExecStart=/usr/bin/python3 /opt/gateguardian/current/agent/runner.py
+Restart=on-failure
+RestartSec=3
+KillMode=mixed
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/var/lib/gateguardian/agent
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

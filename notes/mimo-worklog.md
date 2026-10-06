@@ -4,22 +4,26 @@
 so Codex (and the owner) can independently verify it. This file is maintained by
 MiMo and is updated at the end of **every** work session.
 
-`notes/` is gitignored, so this file never leaves the machine.
+This file **is tracked and pushed** — the project went private on 2026-10-07,
+so `notes/` (worklog, todo, progress) now lives on GitHub alongside the code.
+Update it at the end of every work session and push, or Codex cannot see the
+change.
 
 ## How to verify MiMo's claims
 
 ```sh
-# 1. What MiMo committed (f2822c0 and eb92a84 are local, not yet pushed)
-git log --oneline -6
+# 1. Sync state — main must match origin/main with a clean tree
+git status -sb          # expect: clean, no ahead/behind
+git log --oneline -8    # tip should be 233955a or newer
 
-# 2. Server test suite (10 tests) — must be green
-cd server && npm test
+# 2. Server tests (17) — must be green
+cd server && npm test   # expect: tests 17, pass 17, fail 0
 
-# 3. UI builds cleanly
+# 3. Agent + rule tests
+make rule-tests         # expect: 10 PASS, 0 FAIL
+
+# 4. UI builds cleanly
 cd server && npm run build
-
-# 4. Working tree state / sync with remote
-git status -sb          # expect: 2 ahead of origin/main, everything else clean
 
 # 5. F5b stays fixed — helper 147 (bpf_d_path) must be 0 in raw_tp sections,
 #    and 2 in lsm/bprm_check_security (LSM programs may call it)
@@ -28,12 +32,136 @@ for s in raw_tp/sched_process_exec lsm/bprm_check_security; do
     "$(llvm-objdump -dr --section="$s" agent/bpf/process.bpf.o | grep -cE 'call 0x93([^0-9a-f]|$)')"
 done
 
-# 6. Nothing private tracked
-git ls-files | grep -E "^notes/|node_modules|\.db$|^build/"   # expect: no output
+# 6. Clone-and-run is self-sufficient (proven 2026-10-07) — must exit 0 and
+#    produce build/*.tar.gz; it installs node_modules itself when absent
+git clone -q . /tmp/gg-verify && (cd /tmp/gg-verify && ./scripts/build-fedora.sh)
+rm -rf /tmp/gg-verify
 
-# 6. Run the dashboard locally
+# 7. No secrets tracked. notes/ IS tracked on purpose — see 2026-10-07 entry
+git ls-files | grep -E "node_modules|\.db$|^build/|^server/dist|\.env$"  # expect: no output
+git ls-files notes/     # expect: 8 files
+
+# 8. Run the dashboard locally
 cd server && GG_ADMIN_PASSWORD='a-long-password' node server/index.js
 ```
+
+---
+
+## 2026-10-07 — Published everything to GitHub + clone-and-run audit (COMPLETE)
+
+**Status: `main` pushed and in sync at `233955a`. Proven from a throwaway
+clone: `make all` and `./scripts/build-fedora.sh` both exit 0 (10 rule-test
+PASS, 17/17 server tests, bundle produced).**
+
+Owner's instructions: the project is going private, so the local record has to
+live on GitHub — *"push the notes and todo files so I can keep everything on
+GitHub"*, then *"is there anything we need to remove from gitignore so even if
+I remove the project from my machine I can still clone the repo and run it
+properly"*.
+
+### 1. Notes and todo published — `7da9adb`
+
+Removed the `notes/` rule (and its `never committed` comment) from
+`.gitignore`, then pushed 6 accumulated commits (`eb92a84` … `7da9adb`).
+Tracked in `notes/`: `mimo-worklog.md`, `todo.md`, `progress.md`,
+`session-2026-10-05.md`, `rule-language-review-notes.md`, `README.md`, the
+Rule Language Guide PDF and the workflow diagram (~1.3 MB of images).
+
+**Secret scan before publishing** (the gate that decided it was safe):
+
+| Check | Result |
+|---|---|
+| Private keys / certificates | none |
+| GitHub, GitLab, npm tokens | none |
+| AWS / cloud keys | none |
+| Long hex blobs (possible keys) | none |
+| Credentials | only documented test defaults |
+
+The only credentials in `notes/` are `changeme`, `analyst123`, `password123`,
+`beta-test-password-123` — test defaults for a local dev database and a
+stopped VM; they do not appear anywhere else in the tree. **Safe while
+private; rotate if the repo is ever made public.** Recorded in the commit
+message so the requirement survives.
+
+### 2. Clone-and-run audit — `233955a`
+
+**The build was already self-sufficient — nothing needed un-ignoring to make
+it build.** Verified by `git clone . /tmp/gg-final` and running the real
+pipeline: `make all` exit 0, `./scripts/build-fedora.sh` exit 0, 10 rule-test
+PASS, 17/17 server tests, `build/gateguardian-0.1.0-beta.1.tar.gz` +
+`.sha256` produced. `scripts/build-fedora.sh:108` runs `npm ci` when
+`server/node_modules` is absent, so a bare clone needs no manual step.
+
+**What was genuinely broken was data loss, not the build.** The `tests/`
+rule (`tests/` → `!tests/` → `tests/*` → three exceptions) ignored twelve
+source files that would have been destroyed with this machine:
+
+- **6 live sensor harnesses** — `file_sensor_live.py` (120 lines),
+  `network_sensor_live.py` (117), `process_sensor_live.py` (211),
+  `unified_loader_live.py` (162), `process_injection_live.py` (210),
+  `process_memory_live.py` (208). These are the `sudo` scripts used to
+  validate sensors on a host and are **not reproducible without rewriting**.
+- **6 C unit tests** — `detection_test.c` (254), `enrichment_test.c` (139),
+  `process_event_test.c` (156), `file_event_test.c` (75),
+  `normalizer_test.c` (54), `network_event_test.c` (50): loader
+  normalization, enrichment and detection paths.
+
+None are wired into the `Makefile`, which is exactly why they never affected
+the build and why nothing had noticed. All twelve are now tracked (`tests/`
+holds 15 files).
+
+The blanket `tools/` rule went too — its three scripts
+(`embed_rule_source.py`, `agent_stress.py`, `build_rule_language_pdf.py`)
+were *already* tracked (added before the rule), so only `__pycache__` was
+meant to be ignored, and `__pycache__/` already covers both directories.
+Note `tools/embed_rule_source.py` is **load-bearing**: `Makefile:34-35`
+generates `agent/rules/embedded_rules.c` from it, so a clone without it
+cannot build at all.
+
+### What is deliberately still ignored
+
+| Path | Why it must stay ignored |
+|---|---|
+| `server/data/*.db*` | local SQLite DB — password hashes, sessions, agent tokens. Recreated by seed/install |
+| `server/node_modules/` | `npm ci` runs automatically in the build script |
+| `server/dist/` | rebuilt by `npm run build` |
+| `build/` | rebuilt by `scripts/build-fedora.sh` |
+| `*.o`, loader/ggr binaries, `embedded_rules.c` | recompiled / regenerated |
+| `.env`, `*.log`, `tests/__pycache__`, `tools/__pycache__` | local noise |
+
+`server/.gitignore` scopes the DB/dist/node_modules rules;
+`rules/custom/.gitignore` is a **separate, deliberate** choice — its README
+says local `.ggr` rules are ignored "so they do not ... expose private rules".
+
+### Open items handed to Codex
+
+Nothing below is started. Newest first.
+
+1. **Live Fedora install still not run** — `sudo` needs a password here, so no
+   BPF object has ever been loaded on Fedora 44 (kernel 7.2.7-200.fc44,
+   BPF LSM on, `bpf_path_d_path` present, SELinux **Enforcing**/targeted —
+   the untested suspect, `/opt` is `system_u:object_r:usr_t:s0`). Owner runs
+   `./scripts/build-fedora.sh` → `sudo ./deploy/install-fedora.sh` →
+   `gateguardianctl status` → trigger rules at `http://127.0.0.1:3000`. If the
+   agent will not stay up: `sudo journalctl -u gateguardian-agent -n 80
+   --no-pager`. Healthy line is `GateGuardian rules: active=14`; check
+   `NRestarts`, not `is-active` (Ubuntu reported `active` through 721
+   restarts).
+2. **F1** — `scripts/build-beta.sh` writes an **absolute path** into the
+   `.sha256` file, so the checksum is not portable.
+3. **F2** — `deploy/install-ubuntu.sh` clobbers `VERSION` by sourcing
+   `/etc/os-release` in the current shell; also health-check defects.
+4. **F3** — recorded in the 2026-10-06 Ubuntu beta live test entry.
+5. **F6** — `bpf_path_d_path` kfunc is absent before Linux 6.12
+   (`agent/file.bpf.c`). Not a Fedora blocker, the kfunc is present here.
+6. **Known gap left by the F5b fix** — `GG_FIELD_PROCESS_PATH` now reads the
+   invocation name (`bprm->filename`), so `cd /tmp && ./payload` reports
+   `./payload` and `TEMP_EXECUTION` misses it. Deliberately not papered over
+   with a pid→path map: a stale pid reuse would report a *wrong* path, worse
+   than none. Owner decided this was Codex's call (has root).
+7. **Optional, owner's call** — un-ignore `rules/custom/*.ggr` now that the
+   repo is private, so locally authored detection rules survive a machine
+   wipe. Not done: its README documents ignoring them as intentional.
 
 ---
 

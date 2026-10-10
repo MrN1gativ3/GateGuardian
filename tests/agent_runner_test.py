@@ -88,6 +88,72 @@ def main() -> None:
         assert legacy_record.sequence == 1
         migrated.close()
 
+        state_path = Path(directory) / "state.db"
+        state_outbox = runner.AlertOutbox(state_path, max_records=3)
+        assert state_outbox.state_value("applied_revision", 0) == 0
+        state_outbox.set_state_value("applied_revision", 5)
+        state_outbox.close()
+        state_outbox = runner.AlertOutbox(state_path, max_records=3)
+        assert state_outbox.state_value("applied_revision", 0) == 5
+        state_reporter = runner.Reporter(
+            "http://127.0.0.1:3000", "test.token", "state-host",
+            "state-host", "state-boot", SimpleNamespace(pid=os.getpid()),
+            outbox_path=state_path,
+        )
+        assert state_reporter.apply_desired_state({
+            "schema_version": 1, "revision": 4, "artifacts": {},
+        }) is None
+        failed_state = state_reporter.apply_desired_state({
+            "schema_version": 1, "revision": 6,
+            "artifacts": {"rule_pack": {"path": "/missing/rules.ggp"}},
+        })
+        assert failed_state == {
+            "desired_revision": 6, "applied_revision": 5,
+            "status": "failed", "error": "rule pack is unavailable",
+        }
+        assert state_reporter.outbox.state_value("applied_revision", 0) == 5
+        applied_state = state_reporter.apply_desired_state({
+            "schema_version": 1, "revision": 6, "artifacts": {},
+        })
+        assert applied_state == {
+            "desired_revision": 6, "applied_revision": 6,
+            "status": "applied", "error": "",
+        }
+        assert state_reporter.outbox.state_value("applied_revision", 0) == 6
+        pack = Path(directory) / "rules.ggp"
+        public_key = Path(directory) / "rules.pub"
+        pack.write_bytes(b"signed-pack-placeholder")
+        public_key.write_bytes(b"public-key-placeholder")
+        old_pack = os.environ.get("GG_RULE_PACK")
+        old_key = os.environ.get("GG_RULE_PUBLIC_KEY")
+        old_verifier = os.environ.get("GG_GGRPACK")
+        os.environ.update({
+            "GG_RULE_PACK": str(pack), "GG_RULE_PUBLIC_KEY": str(public_key),
+            "GG_GGRPACK": str(Path(directory) / "missing-ggrpack"),
+        })
+        try:
+            verification_failure = state_reporter.apply_desired_state({
+                "schema_version": 1, "revision": 7,
+                "artifacts": {"rule_pack": {
+                    "path": str(pack), "public_key": str(public_key),
+                    "minimum_revision": 7,
+                }},
+            })
+        finally:
+            for name, value in (("GG_RULE_PACK", old_pack),
+                                ("GG_RULE_PUBLIC_KEY", old_key),
+                                ("GG_GGRPACK", old_verifier)):
+                if value is None:
+                    os.environ.pop(name, None)
+                else:
+                    os.environ[name] = value
+        assert verification_failure == {
+            "desired_revision": 7, "applied_revision": 6,
+            "status": "failed", "error": "rule pack verification failed",
+        }
+        assert state_reporter.outbox.state_value("applied_revision", 0) == 6
+        state_reporter.outbox.close()
+
     reports: list[tuple[str, dict]] = []
     reporter = runner.Reporter(
         "http://127.0.0.1:3000", "test.token", "runner-test-host",
@@ -129,6 +195,9 @@ def main() -> None:
         return {"ok": True}
 
     reporter.post = post
+    reporter.get = lambda path: {
+        "schema_version": 1, "revision": 7, "artifacts": {},
+    }
     reporter.enqueue(
         "ALERT RULE=[TEST] RULE_ID=[GGR-TEST-1] SEVERITY=[high] "
         "MONOTONIC_NS=[123] SOURCE=[process] OPERATION=[exec]"
@@ -160,6 +229,9 @@ def main() -> None:
     assert "WALL_MS=[" in alerts[1]["records"][0]["payload"]
     assert "CLOCK_UNCERTAINTY_NS=[" in alerts[1]["records"][0]["payload"]
     assert alert_attempts == 3
+    reported = [body for path, body in reports
+                if path == "/api/v1/agent/reported-state"]
+    assert reported and reported[-1]["applied_revision"] == 7
     assert reporter.outbox.count() == 0
     reporter.outbox.close()
 

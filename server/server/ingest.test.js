@@ -123,6 +123,69 @@ test("versioned batches acknowledge atomically and replay without duplicates", a
 });
 
 
+test("an agent fetches its desired state and reports convergence without stale rollback", async () => {
+  const { app, db } = buildServer({ dbPath: ":memory:", logger: false });
+  const headers = agentToken(db, "state", "state-secret");
+  const claimed = await app.inject({
+    method: "POST", url: "/api/v1/ingest/health", headers,
+    payload: { host_id: "state-host", hostname: "state-host" },
+  });
+  assert.equal(claimed.statusCode, 200);
+  const agentId = claimed.json().agent_id;
+  db.prepare(
+    `INSERT INTO agent_state
+     (agent_id, desired_revision, desired_artifacts, desired_updated_at)
+     VALUES (?, 2, ?, ?)`
+  ).run(agentId, JSON.stringify({ rule_pack: { path: "/missing/rules.ggp" } }), Date.now());
+
+  const desired = await app.inject({
+    method: "GET", url: "/api/v1/agent/desired-state", headers,
+  });
+  assert.equal(desired.statusCode, 200);
+  assert.deepEqual(desired.json(), {
+    schema_version: 1,
+    revision: 2,
+    artifacts: { rule_pack: { path: "/missing/rules.ggp" } },
+  });
+
+  const failed = await app.inject({
+    method: "POST", url: "/api/v1/agent/reported-state", headers,
+    payload: {
+      desired_revision: 2, applied_revision: 0, status: "failed",
+      error: "rule pack is unavailable",
+    },
+  });
+  assert.equal(failed.statusCode, 200);
+  let state = db.prepare("SELECT * FROM agent_state WHERE agent_id = ?").get(agentId);
+  assert.equal(state.reported_desired_revision, 2);
+  assert.equal(state.reported_revision, 0);
+  assert.equal(state.reported_status, "failed");
+
+  const applied = await app.inject({
+    method: "POST", url: "/api/v1/agent/reported-state", headers,
+    payload: { desired_revision: 2, applied_revision: 2, status: "applied", error: "" },
+  });
+  assert.equal(applied.statusCode, 200);
+  const stale = await app.inject({
+    method: "POST", url: "/api/v1/agent/reported-state", headers,
+    payload: { desired_revision: 1, applied_revision: 1, status: "applied", error: "" },
+  });
+  assert.equal(stale.statusCode, 409);
+  state = db.prepare("SELECT * FROM agent_state WHERE agent_id = ?").get(agentId);
+  assert.equal(state.reported_revision, 2);
+  assert.equal(state.reported_desired_revision, 2);
+
+  const unclaimedHeaders = agentToken(db, "other-state", "other-secret");
+  const unclaimed = await app.inject({
+    method: "GET", url: "/api/v1/agent/desired-state", headers: unclaimedHeaders,
+  });
+  assert.equal(unclaimed.statusCode, 409);
+
+  await app.close();
+  db.close();
+});
+
+
 test("an enrolled token cannot impersonate a second host", async () => {
   const { app, db } = buildServer({ dbPath: ":memory:", logger: false });
   const secret = "test-secret";

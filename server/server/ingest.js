@@ -394,6 +394,62 @@ export function registerIngestRoutes(app, db, audit) {
     };
   });
 
+  app.get("/api/v1/agent/desired-state", async (req, reply) => {
+    const token = authenticateAgent(db, req);
+    if (!token) return reply.code(401).send({ error: "invalid agent token" });
+    if (!token.agent_id) return reply.code(409).send({ error: "agent is not enrolled" });
+    const state = db.prepare(
+      "SELECT desired_revision, desired_artifacts FROM agent_state WHERE agent_id = ?"
+    ).get(token.agent_id);
+    return {
+      schema_version: 1,
+      revision: state?.desired_revision ?? 0,
+      artifacts: JSON.parse(state?.desired_artifacts ?? "{}"),
+    };
+  });
+
+  app.post("/api/v1/agent/reported-state", async (req, reply) => {
+    const token = authenticateAgent(db, req);
+    if (!token) return reply.code(401).send({ error: "invalid agent token" });
+    if (!token.agent_id) return reply.code(409).send({ error: "agent is not enrolled" });
+    const body = req.body || {};
+    const desiredRevision = body.desired_revision;
+    const appliedRevision = body.applied_revision;
+    const status = String(body.status || "");
+    if (!Number.isSafeInteger(desiredRevision) || desiredRevision < 0 ||
+        !Number.isSafeInteger(appliedRevision) || appliedRevision < 0 ||
+        !new Set(["applied", "failed"]).has(status) ||
+        (status === "applied" && appliedRevision !== desiredRevision)) {
+      return reply.code(400).send({ error: "invalid reported state" });
+    }
+    const state = db.prepare("SELECT * FROM agent_state WHERE agent_id = ?").get(token.agent_id);
+    const serverRevision = state?.desired_revision ?? 0;
+    const currentRevision = state?.reported_revision ?? 0;
+    const lastAttempt = state?.reported_desired_revision ?? 0;
+    if (desiredRevision !== serverRevision || desiredRevision < lastAttempt ||
+        appliedRevision < currentRevision) {
+      return reply.code(409).send({ error: "stale reported state" });
+    }
+    const nextApplied = status === "applied" ? appliedRevision : currentRevision;
+    db.prepare(
+      `INSERT INTO agent_state
+       (agent_id, desired_revision, desired_artifacts, desired_updated_at,
+        reported_desired_revision, reported_revision, reported_status,
+        reported_error, reported_at)
+       VALUES (?, ?, '{}', 0, ?, ?, ?, ?, ?)
+       ON CONFLICT(agent_id) DO UPDATE SET
+         reported_desired_revision=excluded.reported_desired_revision,
+         reported_revision=excluded.reported_revision,
+         reported_status=excluded.reported_status,
+         reported_error=excluded.reported_error,
+         reported_at=excluded.reported_at`
+    ).run(
+      token.agent_id, serverRevision, desiredRevision, nextApplied, status,
+      String(body.error || "").slice(0, 1024), Date.now(),
+    );
+    return { ok: true };
+  });
+
   // Alerts: accepts { alerts: [...] } where items are raw loader lines
   // (strings) or already-parsed objects, plus optional host metadata.
   app.post("/api/v1/ingest/alerts", async (req, reply) => {

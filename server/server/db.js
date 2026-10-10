@@ -139,6 +139,19 @@ CREATE TABLE IF NOT EXISTS agent_acknowledgements (
   PRIMARY KEY(agent_id, boot_id)
 );
 
+CREATE TABLE IF NOT EXISTS agent_state (
+  agent_id                    INTEGER PRIMARY KEY REFERENCES agents(id) ON DELETE CASCADE,
+  desired_revision            INTEGER NOT NULL DEFAULT 0,
+  desired_artifacts           TEXT NOT NULL DEFAULT '{}',
+  desired_updated_at          INTEGER NOT NULL DEFAULT 0,
+  reported_desired_revision   INTEGER NOT NULL DEFAULT 0,
+  reported_revision           INTEGER NOT NULL DEFAULT 0,
+  reported_status             TEXT NOT NULL DEFAULT 'pending'
+                              CHECK (reported_status IN ('pending','applied','failed')),
+  reported_error              TEXT NOT NULL DEFAULT '',
+  reported_at                 INTEGER NOT NULL DEFAULT 0
+);
+
 CREATE TABLE IF NOT EXISTS alert_notes (
   id         INTEGER PRIMARY KEY AUTOINCREMENT,
   alert_id   INTEGER NOT NULL REFERENCES alerts(id) ON DELETE CASCADE,

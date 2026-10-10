@@ -265,6 +265,21 @@ class AlertOutbox:
         with self.lock:
             return self.db.execute("SELECT COUNT(*) FROM alerts").fetchone()[0]
 
+    def state_value(self, key: str, default: int) -> int:
+        with self.lock:
+            row = self.db.execute(
+                "SELECT value FROM queue_state WHERE key = ?", (key,)
+            ).fetchone()
+            return int(row[0]) if row else default
+
+    def set_state_value(self, key: str, value: int) -> None:
+        with self.lock, self.db:
+            self.db.execute(
+                "INSERT INTO queue_state (key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (key, value),
+            )
+
     def close(self) -> None:
         with self.lock:
             self.db.close()
@@ -329,6 +344,69 @@ class Reporter:
                 raise RuntimeError(f"server returned HTTP {response.status}")
             body = response.read()
             return json.loads(body) if body else {}
+
+    def get(self, path: str) -> dict:
+        request = urllib.request.Request(
+            f"{self.server}{path}",
+            headers={"Authorization": f"Bearer {self.token}"},
+            method="GET",
+        )
+        with urllib.request.urlopen(request, timeout=4) as response:
+            if response.status != 200:
+                raise RuntimeError(f"server returned HTTP {response.status}")
+            return json.loads(response.read())
+
+    def apply_desired_state(self, desired: dict) -> dict | None:
+        applied = self.outbox.state_value("applied_revision", 0)
+        if desired.get("schema_version") != 1:
+            raise ValueError("unsupported desired-state schema")
+        revision = desired.get("revision")
+        if not isinstance(revision, int) or revision < 0:
+            raise ValueError("invalid desired-state revision")
+        if revision <= applied:
+            return None
+        artifacts = desired.get("artifacts", {})
+        if not isinstance(artifacts, dict):
+            raise ValueError("invalid desired-state artifacts")
+        error = ""
+        unsupported = set(artifacts) - {"rule_pack"}
+        if unsupported:
+            error = "unsupported desired-state artifact"
+        elif "rule_pack" in artifacts:
+            rule_pack = artifacts["rule_pack"]
+            path = Path(str(rule_pack.get("path", ""))) if isinstance(rule_pack, dict) else Path()
+            if not path.is_file():
+                error = "rule pack is unavailable"
+            else:
+                public_key = Path(str(rule_pack.get("public_key", "")))
+                minimum = rule_pack.get("minimum_revision", revision)
+                active_pack = Path(os.environ.get("GG_RULE_PACK", ""))
+                active_key = Path(os.environ.get("GG_RULE_PUBLIC_KEY", ""))
+                if path != active_pack or public_key != active_key or not public_key.is_file():
+                    error = "rule pack is not active"
+                else:
+                    verifier = os.environ.get(
+                        "GG_GGRPACK", "/opt/gateguardian/current/agent/ggrpack"
+                    )
+                    try:
+                        verified = subprocess.run(
+                            [verifier, "verify", str(path), str(public_key), str(minimum)],
+                            text=True, capture_output=True, timeout=10,
+                        )
+                        if verified.returncode:
+                            error = "rule pack signature is invalid"
+                    except (OSError, subprocess.TimeoutExpired):
+                        error = "rule pack verification failed"
+        if error:
+            return {
+                "desired_revision": revision, "applied_revision": applied,
+                "status": "failed", "error": error,
+            }
+        self.outbox.set_state_value("applied_revision", revision)
+        return {
+            "desired_revision": revision, "applied_revision": revision,
+            "status": "applied", "error": "",
+        }
 
     def enqueue(self, line: str) -> None:
         try:
@@ -420,6 +498,7 @@ class Reporter:
 
     def run(self) -> None:
         next_health = 0.0
+        next_state = 0.0
         while not self.stop.is_set() or self.outbox.count():
             now = time.monotonic()
             if now >= next_health:
@@ -432,6 +511,17 @@ class Reporter:
                     with self.lock:
                         self.last_error = f"server: {error}"[:1024]
                 next_health = now + 10
+            if now >= next_state:
+                try:
+                    report = self.apply_desired_state(
+                        self.get("/api/v1/agent/desired-state")
+                    )
+                    if report:
+                        self.post("/api/v1/agent/reported-state", report)
+                except Exception as error:
+                    with self.lock:
+                        self.last_error = f"desired state: {error}"[:1024]
+                next_state = now + 30
             pending = self.outbox.batch(100)
             if pending:
                 try:

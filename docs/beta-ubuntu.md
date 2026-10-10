@@ -108,6 +108,8 @@ sudo ./deploy/uninstall-ubuntu.sh --purge  # remove everything
 
 ## Test boundary
 
+Read the [beta threat model](threat-model.md) before running malware.
+
 Use an isolated VM and keep a snapshot. This beta has verified telemetry,
 rule evaluation, process-exec blocking, signed packs, rollback protection,
 local alert ingest, and dashboard viewing. Only the initial process-exec rule

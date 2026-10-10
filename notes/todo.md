@@ -114,7 +114,7 @@ Updated: 2026-10-10
 
 ## Trust and identity
 
-- [ ] Write down the threat model, intended detection scope, and known sensor
+- [x] Write down the threat model, intended detection scope, and known sensor
   blind spots.
 - [x] Attach stable host ID and boot ID to events; define wall-clock mapping and
   clock-quality handling for monotonic event timestamps.

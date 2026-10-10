@@ -734,6 +734,12 @@ high-confidence file detection rules.
 - The server now rejects alert records whose embedded boot ID disagrees with
   the authenticated batch and preserves the timing metadata for investigation.
 
+## 2026-10-10 — Beta threat model
+
+- Documented the beta trust boundaries, attacker model, current enforcement,
+  failure behavior, known blind spots, and safe malware-testing requirements.
+- Kept unresolved production controls visible in the project TODO.
+
 ## 2026-10-10 — Collector restart regression
 
 - Added a non-root integration check covering a failed loader startup followed

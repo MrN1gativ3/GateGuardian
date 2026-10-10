@@ -106,7 +106,8 @@ def main():
                 server.close()
                 _, network_status = os.waitpid(network_child_pid, 0)
                 assert network_status == 0, f"Memory-exec network child failed: {network_status}"
-                time.sleep(0.5)
+                # Keep the loader alive through its five-second BPF link audit.
+                time.sleep(5.2)
             finally:
                 if monitor.poll() is None:
                     monitor.send_signal(signal.SIGTERM)
@@ -154,6 +155,7 @@ def main():
             assert "File telemetry totals:" in diagnostics, diagnostics
             assert "Process telemetry totals:" in diagnostics, diagnostics
             assert "Network telemetry totals:" in diagnostics, diagnostics
+            assert "Sensor integrity failure:" not in diagnostics, diagnostics
             print("PASS: unified sensors, proc bootstrap, cross-sensor alerts, and clean shutdown")
             print(diagnostics.strip())
 

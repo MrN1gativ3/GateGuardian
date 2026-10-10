@@ -22,6 +22,23 @@ def main() -> None:
     runner = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(runner)
 
+    original_monotonic_ns = runner.time.monotonic_ns
+    original_time_ns = runner.time.time_ns
+    samples = iter((1_000_000_000, 1_000_002_000))
+    runner.time.monotonic_ns = lambda: next(samples)
+    runner.time.time_ns = lambda: 1_700_000_000_000_000_000
+    stamped = runner.add_clock_context(
+        "ALERT RULE_ID=[GGR-TEST] MONOTONIC_NS=[900000000]", "boot-test"
+    )
+    runner.time.monotonic_ns = original_monotonic_ns
+    runner.time.time_ns = original_time_ns
+    assert "WALL_MS=[1699999999899]" in stamped
+    assert "BOOT_ID=[boot-test]" in stamped
+    assert "CLOCK_UNCERTAINTY_NS=[2000]" in stamped
+    assert runner.add_clock_context("ALERT RULE_ID=[GGR-TEST]", "boot-test").endswith(
+        "RULE_ID=[GGR-TEST]"
+    )
+
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory) / "alerts.db"
         outbox = runner.AlertOutbox(path, max_records=3)
@@ -108,6 +125,9 @@ def main() -> None:
     assert alerts[0]["boot_id"] == "boot-old"
     assert alerts[1]["boot_id"] == "test-boot"
     assert alerts[1]["alerts"][0].startswith("ALERT ")
+    assert "BOOT_ID=[test-boot]" in alerts[1]["alerts"][0]
+    assert "WALL_MS=[" in alerts[1]["alerts"][0]
+    assert "CLOCK_UNCERTAINTY_NS=[" in alerts[1]["alerts"][0]
     assert alert_attempts == 3
     assert reporter.outbox.count() == 0
     reporter.outbox.close()

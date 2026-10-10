@@ -128,6 +128,33 @@ test("monotonic alert identity includes the host boot", async () => {
   db.close();
 });
 
+test("agent clock context sets event time and must match the batch boot", async () => {
+  const { app, db } = buildServer({ dbPath: ":memory:", logger: false });
+  const secret = "clock-secret";
+  db.prepare(
+    "INSERT INTO agent_tokens (token_id, hash, name, created_at) VALUES (?, ?, ?, ?)"
+  ).run("clock", createHash("sha256").update(secret).digest("hex"), "clock", Date.now());
+  const response = await app.inject({
+    method: "POST", url: "/api/v1/ingest/alerts",
+    headers: { authorization: `Bearer clock.${secret}` },
+    payload: {
+      host_id: "clock-host", boot_id: "boot-a",
+      alerts: [
+        "ALERT RULE_ID=[GGR-CLOCK-1] MONOTONIC_NS=[123] WALL_MS=[1700000000123] BOOT_ID=[boot-a] CLOCK_UNCERTAINTY_NS=[2000]",
+        "ALERT RULE_ID=[GGR-CLOCK-2] MONOTONIC_NS=[124] WALL_MS=[1700000000124] BOOT_ID=[boot-b] CLOCK_UNCERTAINTY_NS=[2000]",
+      ],
+    },
+  });
+  assert.equal(response.statusCode, 200);
+  assert.deepEqual(response.json(), { ok: true, accepted: 1, duplicates: 0, rejected: 1 });
+  const alert = db.prepare("SELECT ts, fields FROM alerts").get();
+  assert.equal(alert.ts, 1700000000123);
+  assert.equal(JSON.parse(alert.fields).BOOT_ID, "boot-a");
+  assert.equal(JSON.parse(alert.fields).CLOCK_UNCERTAINTY_NS, "2000");
+  await app.close();
+  db.close();
+});
+
 // The dashboard has to answer "what actually ran" without anyone returning to
 // the host, so the forensic fields alerts.c emits must survive ingest and come
 // back out of both list and detail.

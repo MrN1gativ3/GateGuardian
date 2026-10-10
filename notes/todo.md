@@ -116,7 +116,7 @@ Updated: 2026-10-10
 
 - [ ] Write down the threat model, intended detection scope, and known sensor
   blind spots.
-- [ ] Attach stable host ID and boot ID to events; define wall-clock mapping and
+- [x] Attach stable host ID and boot ID to events; define wall-clock mapping and
   clock-quality handling for monotonic event timestamps.
 - [ ] Monitor agent health and tampering, including collector shutdown, sensor
   detach, unexpected rule/config changes, and sustained event loss.

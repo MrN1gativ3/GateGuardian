@@ -63,10 +63,13 @@ function normalizeAlert(rec, host, nowMs) {
   // A monotonic timestamp is unique only within one boot. An explicit event
   // ID may stand alone; otherwise the sender must provide its boot identity.
   if (!eventId && (!monotonicNs || !host.boot_id)) return null;
+  const recordBootId = String(rec.BOOT_ID ?? rec.boot_id ?? "");
+  if (recordBootId && recordBootId !== host.boot_id) return null;
 
   // Wall-clock: prefer an explicit agent timestamp, else use receipt time.
   // Monotonic-to-wall mapping is done agent-side when available.
-  const ts = Number(rec.ts ?? rec.wall_ms) || nowMs;
+  const mappedTs = Number(rec.WALL_MS ?? rec.wall_ms ?? rec.ts);
+  const ts = Number.isFinite(mappedTs) && mappedTs > 0 ? Math.trunc(mappedTs) : nowMs;
 
   const fields = {};
   for (const [k, v] of Object.entries(rec)) {

@@ -727,6 +727,13 @@ high-confidence file detection rules.
   shebang execution. Five policy blocks completed with zero capture or policy
   read failures; normal executable behavior remained available.
 
+## 2026-10-10 — Alert identity and event time
+
+- Added the originating boot ID, mapped wall-clock time, and clock-sampling
+  uncertainty to alerts before they enter the persistent outbox.
+- The server now rejects alert records whose embedded boot ID disagrees with
+  the authenticated batch and preserves the timing metadata for investigation.
+
 ## 2026-10-10 — Collector restart regression
 
 - Added a non-root integration check covering a failed loader startup followed

@@ -20,6 +20,7 @@ from pathlib import Path
 
 
 ALERT_PREFIXES = ("ALERT ", "RULE_MATCH ")
+MONOTONIC_NS = re.compile(r"\bMONOTONIC_NS=\[(\d+)\]")
 STAT_VALUE = re.compile(r"\b([a-z_]+)=(\d+)")
 STAT_PREFIXES = {
     "File telemetry totals:": "file",
@@ -36,6 +37,20 @@ LOSS_METRICS = {
                 "unmatched_exits"},
     "detection": {"evaluation_errors", "sequence_evicted", "search_limited"},
 }
+
+
+def add_clock_context(line: str, boot: str) -> str:
+    """Map a kernel monotonic timestamp to wall time before queueing it."""
+    match = MONOTONIC_NS.search(line)
+    if not match:
+        return line
+    before = time.monotonic_ns()
+    wall = time.time_ns()
+    after = time.monotonic_ns()
+    anchor = (before + after) // 2
+    wall_ms = (wall + int(match.group(1)) - anchor) // 1_000_000
+    return (f"{line} WALL_MS=[{wall_ms}] BOOT_ID=[{boot}] "
+            f"CLOCK_UNCERTAINTY_NS=[{after - before}]")
 
 
 def required(name: str) -> str:
@@ -197,7 +212,7 @@ class Reporter:
 
     def enqueue(self, line: str) -> None:
         try:
-            evicted = self.outbox.append([line], self.boot)
+            evicted = self.outbox.append([add_clock_context(line, self.boot)], self.boot)
             with self.lock:
                 if evicted:
                     self.dropped_alerts += evicted

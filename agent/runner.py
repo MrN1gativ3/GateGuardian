@@ -5,11 +5,11 @@ from __future__ import annotations
 
 import json
 import os
-import queue
 import re
 import selectors
 import signal
 import socket
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -20,9 +20,22 @@ from pathlib import Path
 
 
 ALERT_PREFIXES = ("ALERT ", "RULE_MATCH ")
-STAT_VALUE = re.compile(r"\b(buffer_full|capture_failures|tracking_failures|"
-                        r"syscall_tracking_failures|unmatched_exits|"
-                        r"syscall_unmatched_exits)=(\d+)")
+STAT_VALUE = re.compile(r"\b([a-z_]+)=(\d+)")
+STAT_PREFIXES = {
+    "File telemetry totals:": "file",
+    "Process telemetry totals:": "process",
+    "Network telemetry totals:": "network",
+    "Detection totals:": "detection",
+    "Enrichment totals:": "enrichment",
+}
+LOSS_METRICS = {
+    "file": {"buffer_full", "capture_failures"},
+    "process": {"buffer_full", "capture_failures", "policy_read_failures",
+                "syscall_tracking_failures", "syscall_unmatched_exits"},
+    "network": {"buffer_full", "capture_failures", "tracking_failures",
+                "unmatched_exits"},
+    "detection": {"evaluation_errors", "sequence_evicted", "search_limited"},
+}
 
 
 def required(name: str) -> str:
@@ -59,23 +72,92 @@ def loader_command() -> list[str]:
     return command
 
 
+class AlertOutbox:
+    """Bounded disk queue; rows leave only after the server accepts them."""
+
+    def __init__(self, path: str | Path, max_records: int):
+        if max_records < 1:
+            raise ValueError("GG_QUEUE_MAX_ALERTS must be a positive integer")
+        self.max_records = max_records
+        self.path = str(path)
+        self.lock = threading.Lock()
+        if self.path != ":memory:":
+            target = Path(self.path)
+            target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.db = sqlite3.connect(self.path, timeout=2, check_same_thread=False)
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute(
+            "CREATE TABLE IF NOT EXISTS alerts ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT, line TEXT NOT NULL, "
+            "boot_id TEXT NOT NULL DEFAULT '')"
+        )
+        columns = {row[1] for row in self.db.execute("PRAGMA table_info(alerts)")}
+        if "boot_id" not in columns:
+            self.db.execute("ALTER TABLE alerts ADD COLUMN boot_id TEXT NOT NULL DEFAULT ''")
+        self.db.commit()
+        if self.path != ":memory:":
+            os.chmod(self.path, 0o600)
+
+    def append(self, lines: list[str], boot_id: str) -> int:
+        if not lines:
+            return 0
+        with self.lock, self.db:
+            self.db.executemany(
+                "INSERT INTO alerts (line, boot_id) VALUES (?, ?)",
+                ((line, boot_id) for line in lines),
+            )
+            count = self.db.execute("SELECT COUNT(*) FROM alerts").fetchone()[0]
+            evicted = max(count - self.max_records, 0)
+            if evicted:
+                self.db.execute(
+                    "DELETE FROM alerts WHERE id IN "
+                    "(SELECT id FROM alerts ORDER BY id LIMIT ?)", (evicted,)
+                )
+        return evicted
+
+    def batch(self, limit: int) -> list[tuple[int, str, str]]:
+        with self.lock:
+            first = self.db.execute(
+                "SELECT boot_id FROM alerts ORDER BY id LIMIT 1"
+            ).fetchone()
+            if not first:
+                return []
+            return self.db.execute(
+                "SELECT id, line, boot_id FROM alerts WHERE boot_id = ? "
+                "ORDER BY id LIMIT ?", (first[0], limit)
+            ).fetchall()
+
+    def ack_through(self, row_id: int) -> None:
+        with self.lock, self.db:
+            self.db.execute("DELETE FROM alerts WHERE id <= ?", (row_id,))
+
+    def count(self) -> int:
+        with self.lock:
+            return self.db.execute("SELECT COUNT(*) FROM alerts").fetchone()[0]
+
+    def close(self) -> None:
+        with self.lock:
+            self.db.close()
+
+
 class Reporter:
     def __init__(self, server: str, token: str, host_id: str, hostname: str,
-                 boot: str, loader: subprocess.Popen[str]):
+                 boot: str, loader: subprocess.Popen[str],
+                 outbox_path: str | Path = ":memory:", outbox_max: int = 4096):
         self.server = server.rstrip("/")
         self.token = token
         self.host_id = host_id
         self.hostname = hostname
         self.boot = boot
         self.loader = loader
-        self.alerts: queue.Queue[str] = queue.Queue(maxsize=4096)
+        self.outbox = AlertOutbox(outbox_path, outbox_max)
         self.stop = threading.Event()
         self.started = time.monotonic()
         self.last_cpu_at = self.started
         self.last_cpu_ticks: int | None = None
         self.output_records = 0
         self.dropped_alerts = 0
-        self.sensor_drops: dict[str, int] = {}
+        self.component_metrics: dict[str, dict[str, int]] = {}
         self.last_error = ""
         self.lock = threading.Lock()
 
@@ -115,33 +197,53 @@ class Reporter:
 
     def enqueue(self, line: str) -> None:
         try:
-            self.alerts.put_nowait(line)
-        except queue.Full:
+            evicted = self.outbox.append([line], self.boot)
+            with self.lock:
+                if evicted:
+                    self.dropped_alerts += evicted
+                    self.last_error = "local alert outbox full"
+        except sqlite3.Error as error:
             with self.lock:
                 self.dropped_alerts += 1
-                self.last_error = "local alert queue full"
+                self.last_error = f"outbox: {error}"[:1024]
 
     def observe_diagnostic(self, line: str) -> None:
-        sensor = next((name for name in ("File", "Process", "Network")
-                       if line.startswith(f"{name} telemetry totals:")), None)
-        if not sensor:
+        component = next((name for prefix, name in STAT_PREFIXES.items()
+                          if line.startswith(prefix)), None)
+        if not component:
             return
-        total = sum(int(match.group(2)) for match in STAT_VALUE.finditer(line))
+        metrics = {match.group(1): int(match.group(2))
+                   for match in STAT_VALUE.finditer(line)}
         with self.lock:
-            self.sensor_drops[sensor.lower()] = total
+            self.component_metrics[component] = metrics
 
     def health(self) -> dict:
         cpu, rss = self.resources()
+        queued = self.outbox.count()
         with self.lock:
-            drops = sum(self.sensor_drops.values()) + self.dropped_alerts
             error = self.last_error
-            sensors = [
-                {"name": name, "status": "degraded" if value else "ok", "drops": value}
-                for name, value in sorted(self.sensor_drops.items())
-            ]
-        if not sensors:
-            sensors = [{"name": name, "status": "starting", "drops": 0}
-                       for name in ("file", "network", "process")]
+            dropped_alerts = self.dropped_alerts
+            components = []
+            for name, metrics in sorted(self.component_metrics.items()):
+                loss = sum(metrics.get(key, 0) for key in LOSS_METRICS.get(name, ()))
+                components.append({
+                    "name": name,
+                    "status": "degraded" if loss else "ok",
+                    "drops": loss,
+                    "metrics": metrics.copy(),
+                })
+        if not components:
+            components = [{"name": name, "status": "starting", "drops": 0,
+                           "metrics": {}}
+                          for name in ("file", "network", "process")]
+        components.append({
+            "name": "outbox",
+            "status": "degraded" if dropped_alerts else "ok",
+            "drops": dropped_alerts,
+            "queued": queued,
+            "metrics": {},
+        })
+        drops = sum(item["drops"] for item in components)
         return {
             "host_id": self.host_id,
             "hostname": self.hostname,
@@ -153,20 +255,13 @@ class Reporter:
             "mem_rss_bytes": rss,
             "event_rate": round(self.output_records / max(time.monotonic() - self.started, 1), 2),
             "drops_total": drops,
-            "sensors": sensors,
+            "sensors": components,
             "last_error": error,
         }
 
     def run(self) -> None:
-        pending: list[str] = []
         next_health = 0.0
-        while not self.stop.is_set() or pending or not self.alerts.empty():
-            try:
-                pending.append(self.alerts.get(timeout=0.5))
-                while len(pending) < 100:
-                    pending.append(self.alerts.get_nowait())
-            except queue.Empty:
-                pass
+        while not self.stop.is_set() or self.outbox.count():
             now = time.monotonic()
             if now >= next_health:
                 try:
@@ -178,19 +273,22 @@ class Reporter:
                     with self.lock:
                         self.last_error = f"server: {error}"[:1024]
                 next_health = now + 10
+            pending = self.outbox.batch(100)
             if pending:
                 try:
                     self.post("/api/v1/ingest/alerts", {
                         "host_id": self.host_id, "hostname": self.hostname,
-                        "boot_id": self.boot, "alerts": pending.copy(),
+                        "boot_id": pending[0][2] or self.boot,
+                        "alerts": [line for _, line, _ in pending],
                     })
-                    pending.clear()
+                    self.outbox.ack_through(pending[-1][0])
                 except Exception as error:
                     with self.lock:
                         self.last_error = f"server: {error}"[:1024]
-                    if len(pending) > 4096:
-                        del pending[:-4096]
-                    self.stop.wait(2)
+                    if self.stop.wait(2):
+                        break
+            else:
+                self.stop.wait(0.5)
 
 
 def main() -> int:
@@ -198,6 +296,9 @@ def main() -> int:
         server = required("GG_SERVER")
         token = required("GG_AGENT_TOKEN")
         host_id = os.environ.get("GG_HOST_ID", "").strip() or Path("/etc/machine-id").read_text().strip()
+        outbox_path = (os.environ.get("GG_QUEUE_PATH", "").strip() or
+                       "/var/lib/gateguardian/agent/alerts.db")
+        outbox_max = int(os.environ.get("GG_QUEUE_MAX_ALERTS", "4096"))
         command = loader_command()
     except (OSError, ValueError) as error:
         print(f"GateGuardian agent configuration error: {error}", file=sys.stderr)
@@ -205,7 +306,8 @@ def main() -> int:
 
     process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                text=True, bufsize=1)
-    reporter = Reporter(server, token, host_id, socket.gethostname(), boot_id(), process)
+    reporter = Reporter(server, token, host_id, socket.gethostname(), boot_id(), process,
+                        outbox_path, outbox_max)
     sender = threading.Thread(target=reporter.run, name="gateguardian-reporter", daemon=True)
     sender.start()
 
@@ -239,6 +341,8 @@ def main() -> int:
     result = process.wait()
     reporter.stop.set()
     sender.join(timeout=6)
+    if not sender.is_alive():
+        reporter.outbox.close()
     return result
 
 

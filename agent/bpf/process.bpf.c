@@ -1,10 +1,10 @@
 #include "vmlinux.h"
 #include "../include/events.h"
 #include "../include/exec_policy.h"
-#include "../include/ggr_exec_policy.h"
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_tracing.h>
 #include <bpf/bpf_core_read.h>
+#include "../include/ggr_exec_policy.h"
 
 /* Kernel producers submit records here; the userspace loader consumes them. */
 struct {
@@ -72,6 +72,9 @@ struct {
 
 struct gg_exec_policy_scratch {
     char path[4096];
+    /* Basename matching starts inside path; this tail keeps the maximum
+     * pattern span inside the map value for verifier bounds analysis. */
+    char path_tail[GG_EXEC_POLICY_PATTERN_SIZE];
 };
 
 struct {
@@ -80,6 +83,22 @@ struct {
     __type(key, __u32);
     __type(value, struct gg_exec_policy_scratch);
 } ggrExecPolicyScratch SEC(".maps");
+
+struct gg_exec_policy_name_scan {
+    struct gg_exec_policy_scratch *scratch;
+    __u32 path_size;
+    __u32 name_offset;
+};
+
+static long scan_exec_name(__u32 index, void *opaque)
+{
+    struct gg_exec_policy_name_scan *scan = opaque;
+    if (index >= scan->path_size || index >= sizeof(scan->scratch->path))
+        return 1;
+    if (scan->scratch->path[index] == '/')
+        scan->name_offset = index + 1;
+    return 0;
+}
 
 static __always_inline void count_stat(__u32 key)
 {
@@ -543,9 +562,10 @@ int BPF_PROG(enforce_exec_policy, struct linux_binprm *bprm, int ret)
         return ret;
 
     int decision = 0;
-    struct file *file = NULL;
+    /* Keep the LSM hook's trusted pointer provenance for bpf_d_path. */
+    struct file *file = bprm->file;
     long resolved_bytes = -1;
-    int file_error = BPF_CORE_READ_INTO(&file, bprm, file);
+    int file_error = file ? 0 : 1;
     if (policy_count && *policy_count) {
         struct gg_exec_policy_scratch *scratch =
             bpf_map_lookup_elem(&ggrExecPolicyScratch, &key);
@@ -564,13 +584,22 @@ int BPF_PROG(enforce_exec_policy, struct linux_binprm *bprm, int ret)
             __u32 limit = *policy_count;
             if (limit > GG_EXEC_POLICY_MAX_RULES)
                 limit = GG_EXEC_POLICY_MAX_RULES;
-            for (__u32 i = 0; i < 4096; i++) {
-                if (!have_path)
-                    break;
-                if (i >= path_size)
-                    break;
-                if (scratch->path[i] == '/')
-                    name_offset = i + 1;
+            if (have_path) {
+                struct gg_exec_policy_name_scan scan = {
+                    .scratch = scratch,
+                    .path_size = path_size,
+                };
+                if (bpf_loop(path_size, scan_exec_name, &scan, 0) < 0) {
+                    have_path = 0;
+                    count_stat(PROCESS_STAT_POLICY_READ_FAILURE);
+                } else {
+                    name_offset = scan.name_offset;
+                    if (name_offset > path_size ||
+                        name_offset >= sizeof(scratch->path)) {
+                        have_path = 0;
+                        count_stat(PROCESS_STAT_POLICY_READ_FAILURE);
+                    }
+                }
             }
             for (__u32 i = 0; i < GG_EXEC_POLICY_MAX_RULES; i++) {
                 if (i >= limit)

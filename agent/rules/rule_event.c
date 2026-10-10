@@ -135,7 +135,7 @@ static const char *file_operation(uint32_t type)
 static const char *process_operation(uint32_t type)
 {
     static const char *const names[] = {
-        "fork", "exec", "exit", "exec_blocked", "ptrace", "process_vm_write",
+        "fork", "exec", "exit", "exec", "ptrace", "process_vm_write",
         "mmap", "mprotect", "pkey_mprotect", "munmap",
     };
     return type < sizeof(names) / sizeof(names[0]) ? names[type] : NULL;

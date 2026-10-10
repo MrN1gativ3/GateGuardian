@@ -78,8 +78,8 @@ export default function AgentDetail() {
 
       <div className="grid gap-4 lg:grid-cols-3">
         <div className="space-y-4 lg:col-span-2">
-          {/* Sensors */}
-          <Panel title="Sensors" subtitle="reported by the agent heartbeat">
+          {/* Sensors, detection, enrichment, and delivery health. */}
+          <Panel title="Agent components" subtitle="latest cumulative health counters">
             <div className="grid gap-2 p-3 sm:grid-cols-3">
               {agent.sensors.length === 0 && (
                 <div className="text-sm text-zinc-500">No sensor data reported yet.</div>
@@ -110,6 +110,21 @@ export default function AgentDetail() {
                         {s.drops.toLocaleString()}
                       </span>
                     </div>
+                  )}
+                  {s.queued !== undefined && (
+                    <div className="mt-1 text-xs text-zinc-500">
+                      queued: <span className="text-zinc-300">{s.queued.toLocaleString()}</span>
+                    </div>
+                  )}
+                  {Object.keys(s.metrics || {}).length > 0 && (
+                    <dl className="mt-2 space-y-0.5 border-t border-surface-700 pt-2 font-mono text-[11px]">
+                      {Object.entries(s.metrics).map(([name, value]) => (
+                        <div key={name} className="flex justify-between gap-2">
+                          <dt className="truncate text-zinc-600" title={name}>{name}</dt>
+                          <dd className="text-zinc-400">{value.toLocaleString()}</dd>
+                        </div>
+                      ))}
+                    </dl>
                   )}
                 </div>
               ))}

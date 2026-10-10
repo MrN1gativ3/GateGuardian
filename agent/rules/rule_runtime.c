@@ -129,8 +129,15 @@ int gg_rule_runtime_observe_process(struct gg_rule_runtime *runtime,
     struct gg_event_view view;
     struct gg_event_scratch scratch;
     int result = gg_event_from_process(event, &view, &scratch);
-    if (!result)
+    if (!result && event->type == PROCESS_EXEC_BLOCKED && process) {
+        struct gg_process_context parent = {
+            .parent_name = process->parent_name,
+            .parent_path = process->parent_path,
+        };
+        gg_event_apply_process_context(&view, &parent);
+    } else if (!result) {
         gg_event_apply_process_context(&view, process);
+    }
     return result ? result : observe(runtime, &view, callback, context);
 }
 

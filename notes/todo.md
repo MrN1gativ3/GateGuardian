@@ -1,6 +1,6 @@
 # GateGuardian project to-do
 
-Updated: 2026-10-06
+Updated: 2026-10-09
 
 ## Current rule-engine milestone
 
@@ -26,12 +26,15 @@ Updated: 2026-10-06
   `network.protocol` predicates are operational without guessing from ports.
 - [x] Compile standalone process-exec `block` rules into bounded kernel policy
   maps, publish them atomically, and freeze the active maps against userspace writes.
-- [ ] Run the root-only GGR process-block live test and verify denied execution,
+- [x] Run the root-only GGR process-block live test and verify denied execution,
   alert output, counters, and normal executable behavior before expanding policy.
 - [x] Load signed packs with a trusted endpoint public key, persist monotonic
   revision state, and provide an offline key-generation/sign/verify workflow.
 - [ ] Add live atomic rule-pack replacement from the server without restarting
   the agent; retain the current pack if validation or sensor activation fails.
+  **Deferred after design review:** keep offline signing and startup activation
+  for the beta; revisit after the loader enforcement program can be replaced
+  without a sensor coverage gap.
 - [x] Add the `ggrcheck` compiler/validator CLI and regenerate the PDF guide from
   the new `docs/rule-language.md` reference.
 - [x] Run the updated root-only network and unified live suites after the GGR V1
@@ -48,7 +51,8 @@ Updated: 2026-10-06
   ordered-stage semantics and bounded private correlation state.
 - [x] Preserve matched condition locations and stage timestamps in alert evidence.
 - [ ] Expand and tune the initial rule set against benign server/desktop workloads.
-- [ ] Test correlation behavior when a required sensor event is dropped.
+- [x] Test correlation behavior when a required sensor event is dropped; later
+  stages cannot skip or borrow the missing stage, and valid chains still work.
 
 ## Rule language
 
@@ -100,10 +104,12 @@ Updated: 2026-10-06
   process churn; preserve cross-sensor correlation without unbounded state.
 - [ ] Test delayed file/process/network sequences under sustained process churn
   to determine whether the current cache evictions lose expected correlations.
-- [ ] Add a bounded local disk queue so agents can retain events through server
+- [x] Add a bounded local disk queue so agents can retain events through server
   outages and replay them after reconnect; use event IDs to deduplicate retries.
-- [ ] Make overload, cache eviction, partial capture, and shutdown loss visible
-  to alerts and operators.
+- [x] Make overload, cache eviction, partial capture, and queued-alert loss
+  visible to operators through component health counters.
+- [x] Persist each matched alert before returning to the loader loop so abrupt
+  shutdown cannot strand alerts in a temporary memory queue.
 - [ ] Test collector recovery from sensor startup failures and repeated start/stop.
 
 ## Trust and identity
@@ -136,6 +142,8 @@ Updated: 2026-10-06
 - [ ] Add durable event storage, retention controls, and alert search/timelines.
 - [x] Package the Ubuntu beta with startup checks, root-only configuration,
   versioned `/opt/gateguardian` releases, systemd services, and safe removal.
+- [ ] Run the installer preflight, service lifecycle, and live sensor suites on
+  an Ubuntu target. **Deferred until an Ubuntu machine is available.**
 - [ ] Roll out agent binary upgrades in stages, check agent health, and support
   pausing or rolling back a failed release.
 - [x] Add the initial local `gateguardianctl` CLI for service health, versions,
@@ -286,8 +294,8 @@ default rules, local operations, and beta reliability milestones are complete.
   BPF LSM, ring buffers, lockdown, Secure Boot, and required capabilities.
 - [ ] Test x86_64 first and add arm64 after all event layouts, packaging, and
   resource limits pass on real or virtual arm64 systems.
-- [ ] Detect unsupported kernels or missing features before sensor loading and
-  report an actionable error instead of starting with partial silent coverage.
+- [x] Detect unsupported kernels or missing features in the Ubuntu and Fedora
+  installer preflights before sensor loading and report actionable errors.
 - [ ] Validate host, container, cgroup, and PID-namespace identity behavior on
   distributions that configure them differently.
 

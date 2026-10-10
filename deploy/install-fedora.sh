@@ -97,13 +97,6 @@ else
   capability_fail=1
 fi
 
-if [ -r /sys/kernel/btf/vmlinux ] && grep -qa bpf_path_d_path /sys/kernel/btf/vmlinux; then
-  note "  bpf_path_d_path kfunc present   (file sensor)"
-else
-  note "  bpf_path_d_path kfunc ABSENT    file sensor will not load on this kernel"
-  capability_fail=1
-fi
-
 SELINUX_STATE=$(getenforce 2>/dev/null || echo Disabled)
 case "$SELINUX_STATE" in
   Enforcing)

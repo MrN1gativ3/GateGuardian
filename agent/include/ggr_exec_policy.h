@@ -23,16 +23,62 @@ struct gg_exec_policy_rule {
     unsigned int users[GG_EXEC_POLICY_MAX_VALUES];
 };
 
+#ifdef __BPF__
+#define GG_POLICY_FUNCTION static __attribute__((noinline))
+#else
+#define GG_POLICY_FUNCTION static inline __attribute__((always_inline))
+#endif
 #define GG_POLICY_INLINE static inline __attribute__((always_inline))
 
-GG_POLICY_INLINE int gg_exec_policy_pattern_matches(
+/* Separate BPF subprograms keep matcher state from multiplying across rules. */
+GG_POLICY_FUNCTION int gg_exec_policy_rule_valid(
+    const struct gg_exec_policy_rule *rule)
+{
+    return rule->name_count <= GG_EXEC_POLICY_MAX_VALUES &&
+           rule->path_count <= GG_EXEC_POLICY_MAX_VALUES &&
+           rule->user_count <= GG_EXEC_POLICY_MAX_VALUES;
+}
+
+#ifdef __BPF__
+struct gg_exec_policy_compare {
+    const char *pattern;
+    const char *text;
+    unsigned int size;
+    int matched;
+};
+
+static long gg_exec_policy_compare_byte(unsigned int index, void *opaque)
+{
+    struct gg_exec_policy_compare *compare = opaque;
+    if (index >= compare->size || index >= GG_EXEC_POLICY_PATTERN_SIZE)
+        return 1;
+    if (compare->pattern[index] != compare->text[index]) {
+        compare->matched = 0;
+        return 1;
+    }
+    return 0;
+}
+#endif
+
+GG_POLICY_FUNCTION int gg_exec_policy_pattern_matches(
     const struct gg_exec_policy_pattern *pattern,
     const char *text, unsigned int text_size)
 {
-    unsigned int index;
     if (pattern->size > GG_EXEC_POLICY_PATTERN_SIZE ||
         pattern->size > text_size || (!pattern->prefix && pattern->size != text_size))
         return 0;
+#ifdef __BPF__
+    struct gg_exec_policy_compare compare = {
+        .pattern = pattern->value,
+        .text = text,
+        .size = pattern->size,
+        .matched = 1,
+    };
+    if (bpf_loop(compare.size, gg_exec_policy_compare_byte, &compare, 0) < 0)
+        return 0;
+    return compare.matched;
+#else
+    unsigned int index;
     for (index = 0; index < GG_EXEC_POLICY_PATTERN_SIZE; index++) {
         if (index >= pattern->size)
             break;
@@ -40,6 +86,55 @@ GG_POLICY_INLINE int gg_exec_policy_pattern_matches(
             return 0;
     }
     return 1;
+#endif
+}
+
+#ifdef __BPF__
+struct gg_exec_policy_pattern_list {
+    const struct gg_exec_policy_pattern *patterns;
+    const char *text;
+    unsigned int text_size;
+    int matched;
+};
+
+static long gg_exec_policy_match_pattern(unsigned int index, void *opaque)
+{
+    struct gg_exec_policy_pattern_list *list = opaque;
+    if (index >= GG_EXEC_POLICY_MAX_VALUES)
+        return 1;
+    if (gg_exec_policy_pattern_matches(&list->patterns[index], list->text,
+                                       list->text_size)) {
+        list->matched = 1;
+        return 1;
+    }
+    return 0;
+}
+#endif
+
+GG_POLICY_FUNCTION int gg_exec_policy_patterns_match(
+    const struct gg_exec_policy_pattern *patterns, unsigned int count,
+    const char *text, unsigned int text_size)
+{
+    if (!count)
+        return 1;
+#ifdef __BPF__
+    struct gg_exec_policy_pattern_list list = {
+        .patterns = patterns,
+        .text = text,
+        .text_size = text_size,
+    };
+    if (bpf_loop(count, gg_exec_policy_match_pattern, &list, 0) < 0)
+        return 0;
+    return list.matched;
+#else
+    for (unsigned int index = 0; index < GG_EXEC_POLICY_MAX_VALUES; index++) {
+        if (index >= count)
+            break;
+        if (gg_exec_policy_pattern_matches(&patterns[index], text, text_size))
+            return 1;
+    }
+    return 0;
+#endif
 }
 
 GG_POLICY_INLINE int gg_exec_policy_rule_matches(
@@ -49,29 +144,15 @@ GG_POLICY_INLINE int gg_exec_policy_rule_matches(
     unsigned int uid)
 {
     unsigned int index;
-    int matched = rule->name_count == 0;
-    if (rule->name_count > GG_EXEC_POLICY_MAX_VALUES ||
-        rule->path_count > GG_EXEC_POLICY_MAX_VALUES ||
-        rule->user_count > GG_EXEC_POLICY_MAX_VALUES)
+    if (!gg_exec_policy_rule_valid(rule))
         return 0;
-    for (index = 0; index < GG_EXEC_POLICY_MAX_VALUES; index++) {
-        if (index >= rule->name_count)
-            break;
-        if (gg_exec_policy_pattern_matches(&rule->names[index], name, name_size))
-            matched = 1;
-    }
-    if (!matched)
+    if (!gg_exec_policy_patterns_match(rule->names, rule->name_count,
+                                       name, name_size))
         return 0;
-    matched = rule->path_count == 0;
-    for (index = 0; index < GG_EXEC_POLICY_MAX_VALUES; index++) {
-        if (index >= rule->path_count)
-            break;
-        if (gg_exec_policy_pattern_matches(&rule->paths[index], path, path_size))
-            matched = 1;
-    }
-    if (!matched)
+    if (!gg_exec_policy_patterns_match(rule->paths, rule->path_count,
+                                       path, path_size))
         return 0;
-    matched = rule->user_count == 0;
+    int matched = rule->user_count == 0;
     for (index = 0; index < GG_EXEC_POLICY_MAX_VALUES; index++) {
         if (index >= rule->user_count)
             break;
@@ -84,13 +165,11 @@ GG_POLICY_INLINE int gg_exec_policy_rule_matches(
 /* Used only when the kernel cannot resolve the executable path. A matching
  * user means the rule could deny this execution, so enforcement fails closed
  * rather than letting a crafted path bypass it. */
-GG_POLICY_INLINE int gg_exec_policy_rule_may_match_without_path(
+GG_POLICY_FUNCTION int gg_exec_policy_rule_may_match_without_path(
     const struct gg_exec_policy_rule *rule, unsigned int uid)
 {
     unsigned int index;
-    if (rule->name_count > GG_EXEC_POLICY_MAX_VALUES ||
-        rule->path_count > GG_EXEC_POLICY_MAX_VALUES ||
-        rule->user_count > GG_EXEC_POLICY_MAX_VALUES)
+    if (!gg_exec_policy_rule_valid(rule))
         return 0;
     if (!rule->user_count)
         return 1;
@@ -103,6 +182,7 @@ GG_POLICY_INLINE int gg_exec_policy_rule_may_match_without_path(
     return 0;
 }
 
+#undef GG_POLICY_FUNCTION
 #undef GG_POLICY_INLINE
 
 #endif

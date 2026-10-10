@@ -94,9 +94,58 @@ static void test_all_next_stages_and_private_correlation(void)
     gg_rule_image_free(image);
 }
 
+static void test_missing_stage_does_not_complete_or_contaminate(void)
+{
+    struct gg_rule_image *image = compile_sequence();
+    struct gg_engine engine;
+    struct gg_event_view event;
+    struct count count = {0};
+    assert(gg_engine_init(&engine, image) == 0);
+
+    /* The network event cannot skip the required process stage. */
+    base_event(&event, GG_SOURCE_FILE, 10, "create");
+    string_value(&event, GG_FIELD_FILE_FULL_PATH, "/tmp/dropped-stage", GG_VALUE_PATH);
+    object_value(&event, GG_FIELD_FILE, 8, 80, GG_VALUE_FILE_OBJECT);
+    object_value(&event, GG_FIELD_ACTOR, 11, 110, GG_VALUE_PROCESS_OBJECT);
+    assert(gg_engine_observe(&engine, &event, count_match, &count) == 0);
+
+    base_event(&event, GG_SOURCE_NETWORK, 11, "connect");
+    object_value(&event, GG_FIELD_ACTOR, 11, 110, GG_VALUE_PROCESS_OBJECT);
+    assert(gg_engine_observe(&engine, &event, count_match, &count) == 0);
+    assert(count.value == 0);
+
+    /* A matching process/network pair for another file cannot borrow stage one. */
+    base_event(&event, GG_SOURCE_PROCESS, 12, "exec");
+    string_value(&event, GG_FIELD_PROCESS_PATH, "/tmp/unrelated", GG_VALUE_PATH);
+    object_value(&event, GG_FIELD_EXECUTABLE, 9, 90, GG_VALUE_FILE_OBJECT);
+    object_value(&event, GG_FIELD_ACTOR, 30, 300, GG_VALUE_PROCESS_OBJECT);
+    assert(gg_engine_observe(&engine, &event, count_match, &count) == 0);
+
+    base_event(&event, GG_SOURCE_NETWORK, 13, "connect");
+    object_value(&event, GG_FIELD_ACTOR, 30, 300, GG_VALUE_PROCESS_OBJECT);
+    assert(gg_engine_observe(&engine, &event, count_match, &count) == 0);
+    assert(count.value == 0);
+
+    /* The original stage can still complete once its related events arrive. */
+    base_event(&event, GG_SOURCE_PROCESS, 14, "exec");
+    string_value(&event, GG_FIELD_PROCESS_PATH, "/tmp/dropped-stage", GG_VALUE_PATH);
+    object_value(&event, GG_FIELD_EXECUTABLE, 8, 80, GG_VALUE_FILE_OBJECT);
+    object_value(&event, GG_FIELD_ACTOR, 40, 400, GG_VALUE_PROCESS_OBJECT);
+    assert(gg_engine_observe(&engine, &event, count_match, &count) == 0);
+
+    base_event(&event, GG_SOURCE_NETWORK, 15, "connect");
+    object_value(&event, GG_FIELD_ACTOR, 40, 400, GG_VALUE_PROCESS_OBJECT);
+    assert(gg_engine_observe(&engine, &event, count_match, &count) == 1);
+    assert(count.value == 1);
+
+    gg_engine_destroy(&engine);
+    gg_rule_image_free(image);
+}
+
 int main(void)
 {
     test_all_next_stages_and_private_correlation();
-    puts("PASS: ordered mandatory Next stages and private correlation");
+    test_missing_stage_does_not_complete_or_contaminate();
+    puts("PASS: ordered mandatory Next stages, dropped stages, and private correlation");
     return 0;
 }

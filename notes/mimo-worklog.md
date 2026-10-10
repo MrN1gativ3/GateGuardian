@@ -47,6 +47,39 @@ cd server && GG_ADMIN_PASSWORD='a-long-password' node server/index.js
 
 ---
 
+## 2026-10-09 — Codex review of MiMo handoff
+
+Reviewed the reported beta failures against the current source and fixed the
+ones that were still present:
+
+- **F1 fixed:** beta checksums contain a portable relative archive name and
+  are verified during the build.
+- **F2 fixed:** the Ubuntu OS release can no longer overwrite GateGuardian's
+  version; release paths now consistently use `GG_VERSION`.
+- **F3 fixed:** the beta archive was rebuilt from the reviewed source.
+- **F5 documented:** the Ubuntu guide now explains how to enable BPF LSM while
+  preserving the existing LSM list.
+- **F6 fixed:** the file sensor uses the LSM-compatible `bpf_d_path` helper and
+  no longer requires the Linux 6.12-only `bpf_path_d_path` kfunc. Fedora build
+  and install checks for that kfunc were removed.
+- **F7 fixed:** `uninstall-fedora.sh --check` runs without root and makes no
+  changes.
+- **Ubuntu health check added:** installation fails clearly when either service
+  is inactive or restarted during startup instead of reporting false success.
+
+Validation: agent build and all rule tests passed; the runner test passed; all
+five server test files passed; the dashboard production build passed; shell
+syntax and unprivileged Fedora uninstall checks passed; the rebuilt beta
+checksum passed after moving both files to another directory.
+
+Still open: a successful relative exec such as `cd /tmp && ./payload` reports
+the lexical path `./payload`. Resolving it safely requires an LSM-to-exec
+handoff keyed by process identity and live-kernel ordering tests. The high
+telemetry counters from the Fedora stress run also need a repeatable workload
+before tuning limits; neither issue was hidden by a speculative change.
+
+---
+
 ## 2026-10-07 — Live Fedora install verified, then uninstalled (COMPLETE)
 
 **Status: the install the owner ran at 23:46 on 2026-10-06 was healthy with

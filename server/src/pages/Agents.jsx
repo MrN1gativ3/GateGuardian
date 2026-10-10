@@ -78,7 +78,7 @@ export default function Agents() {
                 <th className="px-4 py-2.5 font-medium">Host</th>
                 <th className="px-2 py-2.5 font-medium">Status</th>
                 <th className="px-2 py-2.5 font-medium">Last contact</th>
-                <th className="px-2 py-2.5 font-medium">Sensors</th>
+                <th className="px-2 py-2.5 font-medium">Components</th>
                 <th className="px-2 py-2.5 font-medium">CPU</th>
                 <th className="px-2 py-2.5 font-medium">Memory</th>
                 <th className="px-2 py-2.5 font-medium">Event rate</th>
@@ -153,7 +153,7 @@ function SensorDot({ sensor }) {
   return (
     <span
       className={`h-2.5 w-2.5 rounded-full ${color}`}
-      title={`${sensor.name}: ${sensor.status}${sensor.drops ? ` (${sensor.drops} drops)` : ""}`}
+      title={`${sensor.name}: ${sensor.status}${sensor.drops ? ` (${sensor.drops} drops)` : ""}${sensor.queued ? ` (${sensor.queued} queued)` : ""}`}
     />
   );
 }

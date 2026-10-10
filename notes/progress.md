@@ -692,3 +692,37 @@ high-confidence file detection rules.
   and journaling every raw event while detection still evaluates all events.
 - Packaged the local dashboard for alert review, agent health, triage, roles,
   and audit history. Ubuntu target-kernel live tests remain required.
+
+## 2026-10-09 — Beta portability and durable alert delivery
+
+- Fixed portable archive checksums, Ubuntu release-version handling and service
+  verification, Fedora uninstall preflight, and the file sensor's Ubuntu 6.8
+  compatibility; rebuilt and verified the beta archive.
+- Added a root-private, bounded SQLite alert outbox. The agent retries queued
+  alerts after server outages, removes them only after acknowledgement, and
+  reports oldest-record eviction through its existing drop telemetry.
+- Added persistence, retry, acknowledgement, and capacity tests. Agent, rule,
+  server, dashboard, packaging, and portable checksum validation pass.
+- Preserved the originating boot ID with every queued batch so replay after a
+  reboot keeps event identity and deduplication correct. Added component-level
+  loss and coverage counters plus outbox depth to the agent detail dashboard.
+- Removed the temporary in-memory alert queue. Each matched alert now commits
+  to the bounded outbox before collection continues, closing the abrupt-stop
+  loss window without adding a dependency.
+- Added correlation regression coverage for a missing mandatory `Next` stage,
+  unrelated process/network activity, and successful completion after an
+  incomplete chain. No engine correction was required.
+- Added an unprivileged, read-only Ubuntu installer preflight covering host BPF
+  capabilities, runtime commands and libraries, Node.js, archive integrity, and
+  payload layout. The beta build now runs its argument/root-gate regression test.
+- Ubuntu target-machine validation is explicitly deferred until suitable
+  hardware or a VM is available; Fedora and kernel-independent work can continue.
+
+## 2026-10-09 — GGR process blocking verified live
+
+- Fixed verifier-safe resolved-path matching for signed process-exec block rules.
+- Kept blocked target paths authoritative during userspace enrichment so the
+  enforced GGR rule also emits its alert.
+- Root live validation denied absolute, relative, symlink, descriptor, and
+  shebang execution. Five policy blocks completed with zero capture or policy
+  read failures; normal executable behavior remained available.

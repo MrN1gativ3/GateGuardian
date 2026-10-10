@@ -58,9 +58,8 @@ fi
 # --- host capability report -------------------------------------------------
 #
 # Reports what the sensors will be able to do on THIS machine, so a local test
-# does not fail later with a cryptic libbpf error. Two of these are load-bearing
-# for the sensors: without "bpf" in the LSM list the BPF LSM programs cannot
-# attach, and without the bpf_path_d_path kfunc the file sensor cannot load.
+# does not fail later with a cryptic libbpf error. Without "bpf" in the LSM
+# list the BPF LSM programs cannot attach.
 
 note "Host capability report:"
 if [ -r /sys/kernel/btf/vmlinux ]; then
@@ -76,12 +75,6 @@ elif [ -r /sys/kernel/security/lsm ]; then
   note "                        sensors cannot attach; boot with lsm=...,bpf"
 else
   note "  BPF LSM               unreadable (/sys/kernel/security/lsm)"
-fi
-
-if [ -r /sys/kernel/btf/vmlinux ] && grep -qa bpf_path_d_path /sys/kernel/btf/vmlinux; then
-  note "  bpf_path_d_path kfunc present   (file sensor OK)"
-else
-  note "  bpf_path_d_path kfunc ABSENT    (file sensor will not load on this kernel)"
 fi
 
 note ""

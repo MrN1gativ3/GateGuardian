@@ -135,6 +135,12 @@ static void test_public_event_fields(void)
     assert(gg_event_get(&view, GG_FIELD_PROCESS_PATH, &value));
     assert(gg_event_get(&view, GG_FIELD_PROCESS_PARENT_NAME, &value));
     assert(gg_event_get(&view, GG_FIELD_PROCESS_USER_NAME, &value));
+    process.type = PROCESS_EXEC_BLOCKED;
+    assert(gg_event_from_process(&process, &view, &scratch) == 0);
+    assert(gg_event_get(&view, GG_FIELD_EVENT_OPERATION, &value));
+    assert(value.string.size == 4 &&
+           memcmp(value.string.data, "exec", value.string.size) == 0);
+    process.type = PROCESS_EXEC;
     {
         static const uint8_t parent_name[] = "systemd";
         static const uint8_t parent_path[] = "/usr/lib/systemd/systemd";

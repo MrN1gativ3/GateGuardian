@@ -31,9 +31,6 @@ struct {
     __type(value, __u32);
 } ignoredTgid SEC(".maps");
 
-/* Requires Linux 6.12+ and BPF LSM. */
-extern int bpf_path_d_path(const struct path *path, char *buffer, size_t buf__sz) __ksym;
-
 static __always_inline void count_stat(__u32 key)
 {
     __u64 *value = bpf_map_lookup_elem(&fileStats, &key);
@@ -88,7 +85,7 @@ static __always_inline void capture_path(struct file_event *event,
                                          const struct path *path, bool destination)
 {
     char *buffer = destination ? event->new_path : event->path;
-    if (bpf_path_d_path(path, buffer, sizeof(event->path)) < 0) {
+    if (bpf_d_path((struct path *)path, buffer, sizeof(event->path)) < 0) {
         buffer[0] = '\0';
         event->capture_errors |= destination ? FILE_NEW_PATH_ERROR : FILE_PATH_ERROR;
     }

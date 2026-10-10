@@ -15,6 +15,12 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def read_diagnostics(stream) -> str:
+    """Read without changing the file offset shared with the loader child."""
+    size = os.fstat(stream.fileno()).st_size
+    return os.pread(stream.fileno(), size, 0).decode("utf-8", errors="replace")
+
+
 def main() -> None:
     if os.geteuid() != 0:
         raise SystemExit("Run with sudo to load the process policy.")
@@ -74,14 +80,20 @@ def main() -> None:
             try:
                 deadline = time.monotonic() + 15
                 while time.monotonic() < deadline:
-                    diagnostics.seek(0)
-                    if "ggr_rules=5" in diagnostics.read():
+                    diagnostic_text = read_diagnostics(diagnostics)
+                    if "ggr_rules=5" in diagnostic_text:
                         break
                     if monitor.poll() is not None:
-                        raise RuntimeError("Process policy failed to start")
+                        raise RuntimeError(
+                            f"Process policy failed to start (exit {monitor.returncode})\n"
+                            f"{diagnostic_text[-65536:]}"
+                        )
                     time.sleep(0.1)
                 else:
-                    raise RuntimeError("Process policy startup timed out")
+                    raise RuntimeError(
+                        "Process policy startup timed out\n" +
+                        read_diagnostics(diagnostics)[-65536:]
+                    )
                 for command, options in [
                     ([executable], {}),
                     (["./relative-executable"], {"cwd": directory}),
@@ -113,9 +125,12 @@ def main() -> None:
             finally:
                 if monitor.poll() is None:
                     monitor.send_signal(signal.SIGTERM)
-                    monitor.wait(timeout=10)
-            diagnostics.seek(0)
-            diagnostic_text = diagnostics.read()
+                    try:
+                        monitor.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        monitor.kill()
+                        monitor.wait()
+            diagnostic_text = read_diagnostics(diagnostics)
             assert monitor.returncode == 0, diagnostic_text
             events.seek(0)
             records = events.read().splitlines()

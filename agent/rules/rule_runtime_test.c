@@ -37,7 +37,8 @@ int main(void)
         "version 1; rule exec_rule {"
         " Metadata { id \"GGR-TEST-0001\"; author \"GateGuardian\";"
         " severity low; confidence high; mitre []; }"
-        " Match process { operation = \"exec\"; } Action { alert; } }";
+        " Match process { process.path = \"/tmp/blocked\";"
+        " operation = \"exec\"; } Action { alert; } }";
     struct gg_rule_runtime runtime;
     struct process_event event = {
         .timestamp = 1, .type = PROCESS_EXEC,
@@ -47,11 +48,25 @@ int main(void)
     size_t matches = 0;
 
     strcpy(event.comm, "tool");
+    strcpy(event.filename, "/tmp/blocked");
     assert(gg_rule_runtime_init(&runtime, source, sizeof(source) - 1,
                                 &diagnostics) == 0);
     assert(gg_rule_runtime_observe_process(&runtime, &event, NULL,
                                            count_match, &matches) == 1);
     assert(matches == 1);
+    {
+        static const uint8_t caller_path[] = "/usr/bin/python";
+        struct gg_process_context caller = {
+            .path = {caller_path, sizeof(caller_path) - 1},
+        };
+        event.type = PROCESS_EXEC_BLOCKED;
+        event.timestamp++;
+        event.tgid++;
+        event.process_start_ns++;
+        assert(gg_rule_runtime_observe_process(&runtime, &event, &caller,
+                                               count_match, &matches) == 1);
+        assert(matches == 2);
+    }
     assert(runtime.image != NULL);
     assert(runtime.source_hash[0] != 0 || runtime.source_hash[1] != 0);
     gg_rule_runtime_destroy(&runtime);

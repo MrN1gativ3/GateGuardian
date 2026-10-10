@@ -22,12 +22,42 @@ sudo apt install -y build-essential clang llvm libbpf-dev libelf-dev \
 node --version  # must be v22 or newer
 ```
 
+Confirm that BPF LSM is active:
+
+```sh
+cat /sys/kernel/security/lsm
+```
+
+If that list does not contain `bpf`, edit `/etc/default/grub` and append `bpf`
+to the existing ordered LSM list in `GRUB_CMDLINE_LINUX_DEFAULT`. Preserve the
+LSMs already enabled. For a standard Ubuntu installation, the added kernel
+argument commonly looks like:
+
+```text
+lsm=landlock,lockdown,yama,integrity,apparmor,bpf
+```
+
+Then apply the bootloader change and reboot:
+
+```sh
+sudo update-grub
+sudo reboot
+```
+
+After rebooting, run `cat /sys/kernel/security/lsm` again and confirm that it
+contains `bpf` before installing GateGuardian.
+
 ## Build and install
 
 ```sh
 ./scripts/build-beta.sh
+./deploy/install-ubuntu.sh --check
 sudo ./deploy/install-ubuntu.sh
 ```
+
+`--check` runs without root and does not modify the machine. It verifies the
+Ubuntu release, architecture, kernel BTF and BPF LSM support, required commands
+and loader libraries, Node.js version, archive checksum, and bundle layout.
 
 For a non-interactive install, provide the initial password without writing it
 to a project file:
@@ -52,6 +82,15 @@ sudo gateguardianctl restart
 Configuration is under `/etc/gateguardian`. Runtime data is under
 `/var/lib/gateguardian`. Versioned application files are under
 `/opt/gateguardian/releases`; `current` selects the active release.
+
+The agent keeps up to 4,096 unsent alerts in
+`/var/lib/gateguardian/agent/alerts.db` and replays them after the local server
+recovers. Change `GG_QUEUE_MAX_ALERTS` in `agent.env` if testing requires a
+different disk bound; discarded oldest records are reported as drops. The
+agent detail page shows queue depth and cumulative file, process, network,
+detection, and enrichment counters. Matched alerts are written to the outbox
+before collection continues, so an abrupt agent stop does not leave them only
+in memory.
 
 The beta uses embedded default rules unless all three signed-pack settings in
 `agent.env` are enabled. After changing configuration, run:

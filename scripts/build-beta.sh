@@ -14,6 +14,7 @@ command -v python3 >/dev/null
 make -C "$ROOT" -j"$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)" all
 make -C "$ROOT" rule-tests
 python3 "$ROOT/tests/agent_runner_test.py"
+sh "$ROOT/tests/install_ubuntu_test.sh"
 if [ ! -d "$ROOT/server/node_modules" ]; then
   (cd "$ROOT/server" && npm ci)
 fi
@@ -39,5 +40,10 @@ install -m 0755 "$ROOT/deploy/install-ubuntu.sh" \
   "$ROOT/deploy/uninstall-ubuntu.sh" "$ROOT/deploy/gateguardianctl" "$STAGE/deploy/"
 
 tar -C "$BUILD" -czf "$ARCHIVE" "gateguardian-$VERSION"
-sha256sum "$ARCHIVE" > "$ARCHIVE.sha256"
+(
+  cd "$BUILD"
+  archive=$(basename "$ARCHIVE")
+  sha256sum "$archive" > "$archive.sha256"
+  sha256sum -c "$archive.sha256" >/dev/null
+)
 printf 'Built %s\n' "$ARCHIVE"

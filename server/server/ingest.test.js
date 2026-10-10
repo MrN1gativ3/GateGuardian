@@ -6,6 +6,123 @@ import { hashPassword } from "./auth.js";
 import { buildServer } from "./index.js";
 
 
+function agentToken(db, tokenId = "batch", secret = "batch-secret") {
+  db.prepare(
+    "INSERT INTO agent_tokens (token_id, hash, name, created_at) VALUES (?, ?, ?, ?)"
+  ).run(tokenId, createHash("sha256").update(secret).digest("hex"), tokenId, Date.now());
+  return { authorization: `Bearer ${tokenId}.${secret}` };
+}
+
+function batch(batchId, first, records, overrides = {}) {
+  return {
+    schema_version: 1,
+    batch_id: batchId,
+    host_id: "batch-host",
+    hostname: "batch-hostname",
+    boot_id: "boot-one",
+    first_sequence: first,
+    last_sequence: first + records.length - 1,
+    records: records.map((record, index) => ({
+      event_id: record.event_id,
+      sequence: first + index,
+      record_class: "alert",
+      payload: `ALERT RULE_ID=[GGR-BATCH-1] EVENT_ID=[${record.event_id}] ` +
+        `MONOTONIC_NS=[${first + index}] BOOT_ID=[boot-one]`,
+      ...record,
+    })),
+    ...overrides,
+  };
+}
+
+
+test("versioned batches acknowledge atomically and replay without duplicates", async () => {
+  const { app, db } = buildServer({ dbPath: ":memory:", logger: false });
+  const headers = agentToken(db);
+
+  const original = batch("batch-one", 1, [
+    { event_id: "event-one" }, { event_id: "event-two" },
+  ]);
+  const accepted = await app.inject({
+    method: "POST", url: "/api/v1/ingest/batches", headers, payload: original,
+  });
+  assert.equal(accepted.statusCode, 200);
+  assert.deepEqual(accepted.json(), {
+    ok: true, acknowledged_sequence: 2, accepted: 2, duplicates: 0,
+  });
+
+  const replay = await app.inject({
+    method: "POST", url: "/api/v1/ingest/batches", headers, payload: original,
+  });
+  assert.equal(replay.statusCode, 200);
+  assert.deepEqual(replay.json(), {
+    ok: true, acknowledged_sequence: 2, accepted: 0, duplicates: 2,
+  });
+
+  const overlap = batch("batch-two", 2, [
+    original.records[1], { event_id: "event-three" },
+  ]);
+  const resumed = await app.inject({
+    method: "POST", url: "/api/v1/ingest/batches", headers, payload: overlap,
+  });
+  assert.equal(resumed.statusCode, 200);
+  assert.deepEqual(resumed.json(), {
+    ok: true, acknowledged_sequence: 3, accepted: 1, duplicates: 1,
+  });
+  const staleReplay = await app.inject({
+    method: "POST", url: "/api/v1/ingest/batches", headers, payload: original,
+  });
+  assert.equal(staleReplay.statusCode, 200);
+  assert.equal(staleReplay.json().acknowledged_sequence, 3);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM agent_events").get().n, 3);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM alerts").get().n, 3);
+
+  const reusedId = structuredClone(original);
+  reusedId.records[0].payload += " CHANGED=[1]";
+  const collision = await app.inject({
+    method: "POST", url: "/api/v1/ingest/batches", headers, payload: reusedId,
+  });
+  assert.equal(collision.statusCode, 409);
+
+  const invalidBatches = [
+    { payload: batch("wrong-boot", 4, [{
+      event_id: "wrong-boot-event",
+      payload: "ALERT RULE_ID=[GGR-BATCH-1] EVENT_ID=[wrong-boot-event] " +
+        "MONOTONIC_NS=[4] BOOT_ID=[boot-two]",
+    }]), status: 400 },
+    { payload: batch("gap", 5, [{ event_id: "gap-event" }]), status: 409 },
+    { payload: { ...batch("version", 4, [{ event_id: "version-event" }]),
+                 schema_version: 2 }, status: 400 },
+    { payload: batch("malformed", 4, [{ event_id: "" }]), status: 400 },
+    { payload: batch("oversized", 4,
+        Array.from({ length: 1001 }, (_, i) => ({ event_id: `large-${i}` }))),
+      status: 400 },
+  ];
+  for (const invalid of invalidBatches) {
+    const response = await app.inject({
+      method: "POST", url: "/api/v1/ingest/batches", headers, payload: invalid.payload,
+    });
+    assert.equal(response.statusCode, invalid.status);
+  }
+
+  const conflicting = batch("conflicting", 3, [
+    { event_id: "replacement-three" }, { event_id: "must-roll-back" },
+  ]);
+  const rolledBack = await app.inject({
+    method: "POST", url: "/api/v1/ingest/batches", headers, payload: conflicting,
+  });
+  assert.equal(rolledBack.statusCode, 409);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM agent_events").get().n, 3);
+  assert.equal(
+    db.prepare("SELECT acknowledged_sequence FROM agent_acknowledgements").get()
+      .acknowledged_sequence,
+    3,
+  );
+
+  await app.close();
+  db.close();
+});
+
+
 test("an enrolled token cannot impersonate a second host", async () => {
   const { app, db } = buildServer({ dbPath: ":memory:", logger: false });
   const secret = "test-secret";

@@ -104,6 +104,41 @@ CREATE INDEX IF NOT EXISTS idx_alerts_agent ON alerts(agent_id, ts DESC);
 CREATE INDEX IF NOT EXISTS idx_alerts_severity ON alerts(severity, ts DESC);
 CREATE INDEX IF NOT EXISTS idx_alerts_status ON alerts(status, ts DESC);
 
+CREATE TABLE IF NOT EXISTS event_batches (
+  id             INTEGER PRIMARY KEY AUTOINCREMENT,
+  agent_id       INTEGER NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+  boot_id        TEXT NOT NULL,
+  batch_id       TEXT NOT NULL,
+  digest         TEXT NOT NULL,
+  first_sequence INTEGER NOT NULL,
+  last_sequence  INTEGER NOT NULL,
+  record_count   INTEGER NOT NULL,
+  received_at    INTEGER NOT NULL,
+  UNIQUE(agent_id, batch_id)
+);
+
+CREATE TABLE IF NOT EXISTS agent_events (
+  id           INTEGER PRIMARY KEY AUTOINCREMENT,
+  agent_id     INTEGER NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+  host_id      TEXT NOT NULL,
+  boot_id      TEXT NOT NULL,
+  event_id     TEXT NOT NULL,
+  sequence     INTEGER NOT NULL,
+  record_class TEXT NOT NULL CHECK (record_class IN ('alert','event','health')),
+  payload      TEXT NOT NULL,
+  received_at  INTEGER NOT NULL,
+  UNIQUE(agent_id, event_id),
+  UNIQUE(agent_id, boot_id, sequence)
+);
+CREATE INDEX IF NOT EXISTS idx_agent_events_time ON agent_events(agent_id, received_at);
+
+CREATE TABLE IF NOT EXISTS agent_acknowledgements (
+  agent_id             INTEGER NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+  boot_id              TEXT NOT NULL,
+  acknowledged_sequence INTEGER NOT NULL,
+  PRIMARY KEY(agent_id, boot_id)
+);
+
 CREATE TABLE IF NOT EXISTS alert_notes (
   id         INTEGER PRIMARY KEY AUTOINCREMENT,
   alert_id   INTEGER NOT NULL REFERENCES alerts(id) ON DELETE CASCADE,

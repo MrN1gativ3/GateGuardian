@@ -17,6 +17,7 @@ import { transaction } from "./db.js";
 
 const SEVERITIES = new Set(["info", "low", "medium", "high", "critical"]);
 const HOST_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+const RECORD_CLASSES = new Set(["alert", "event", "health"]);
 
 // Parse `KEY=[value]` records as printed by agent/loader/alerts.c.
 // Values may contain escaped bytes (\xNN) but never an unescaped ']'.
@@ -120,6 +121,72 @@ function dedupHash(hostId, bootId, eventId, monotonicNs, ruleId, processStartNs,
   return createHash("sha256").update(`${hostId}|${identity}`).digest("hex");
 }
 
+function prepareAlertInsert(db) {
+  return db.prepare(
+    `INSERT OR IGNORE INTO alerts
+     (dedup_hash, agent_id, host_id, hostname, ts, monotonic_ns, received_at, rule_id,
+      rule_name, severity, confidence, author, action_alert, action_block, source,
+      operation, outcome, comm, tgid, process_start_ns, pack_revision, pack_hash,
+      evidence, steps, fields, raw, updated_at)
+     VALUES (@dedup_hash, @agent_id, @host_id, @hostname, @ts, @monotonic_ns, @received_at,
+      @rule_id, @rule_name, @severity, @confidence, @author, @action_alert, @action_block,
+      @source, @operation, @outcome, @comm, @tgid, @process_start_ns, @pack_revision,
+      @pack_hash, @evidence, @steps, @fields, @raw, @received_at)`
+  );
+}
+
+function validateBatch(body) {
+  if (body.schema_version !== 1) return "unsupported schema_version";
+  if (!HOST_ID.test(String(body.batch_id || ""))) return "invalid batch_id";
+  if (!HOST_ID.test(String(body.host_id || ""))) return "invalid host_id";
+  if (!HOST_ID.test(String(body.boot_id || ""))) return "invalid boot_id";
+  if (!Array.isArray(body.records) || body.records.length < 1 || body.records.length > 1000) {
+    return "records must contain between 1 and 1000 items";
+  }
+  const first = body.first_sequence;
+  const last = body.last_sequence;
+  if (!Number.isSafeInteger(first) || first < 1 || !Number.isSafeInteger(last) ||
+      last !== first + body.records.length - 1) {
+    return "invalid sequence range";
+  }
+  for (let index = 0; index < body.records.length; index++) {
+    const record = body.records[index];
+    if (!record || typeof record !== "object" ||
+        !HOST_ID.test(String(record.event_id || "")) ||
+        record.sequence !== first + index ||
+        !RECORD_CLASSES.has(record.record_class) ||
+        typeof record.payload !== "string") {
+      return `invalid record at index ${index}`;
+    }
+    if (record.record_class === "alert") {
+      const parsed = parseAlertLine(record.payload);
+      const host = { host_id: body.host_id, hostname: body.hostname || "", boot_id: body.boot_id };
+      if (!parsed || !normalizeAlert({ ...parsed, raw: record.payload }, host, Date.now())) {
+        return `invalid alert at index ${index}`;
+      }
+    }
+  }
+  return null;
+}
+
+function batchDigest(body) {
+  const canonical = {
+    schema_version: body.schema_version,
+    batch_id: body.batch_id,
+    host_id: body.host_id,
+    boot_id: body.boot_id,
+    first_sequence: body.first_sequence,
+    last_sequence: body.last_sequence,
+    records: body.records.map((record) => ({
+      event_id: record.event_id,
+      sequence: record.sequence,
+      record_class: record.record_class,
+      payload: record.payload,
+    })),
+  };
+  return createHash("sha256").update(JSON.stringify(canonical)).digest("hex");
+}
+
 // --- token auth -------------------------------------------------------------
 
 export function authenticateAgent(db, req) {
@@ -210,6 +277,123 @@ export function registerIngestRoutes(app, db, audit) {
     return { ok: true, agent_id: agentId };
   });
 
+  app.post("/api/v1/ingest/batches", async (req, reply) => {
+    const token = authenticateAgent(db, req);
+    if (!token) return reply.code(401).send({ error: "invalid agent token" });
+    const body = req.body || {};
+    const validationError = validateBatch(body);
+    if (validationError) return reply.code(400).send({ error: validationError });
+
+    const nowMs = Date.now();
+    const digest = batchDigest(body);
+    let result;
+    try {
+      result = transaction(db, () => {
+        const agentId = claimAgent(
+          db, token, body.host_id, String(body.hostname || "").slice(0, 255), nowMs,
+        );
+        const existingBatch = db.prepare(
+          "SELECT digest, last_sequence, record_count FROM event_batches " +
+          "WHERE agent_id = ? AND batch_id = ?"
+        ).get(agentId, body.batch_id);
+        const current = db.prepare(
+          "SELECT acknowledged_sequence FROM agent_acknowledgements " +
+          "WHERE agent_id = ? AND boot_id = ?"
+        ).get(agentId, body.boot_id)?.acknowledged_sequence ?? 0;
+        if (existingBatch) {
+          if (existingBatch.digest !== digest) throw new Error("BATCH_CONFLICT");
+          return {
+            agentId, accepted: 0, duplicates: existingBatch.record_count,
+            acknowledged: Math.max(current, existingBatch.last_sequence),
+          };
+        }
+
+        if (body.first_sequence > current + 1) throw new Error("SEQUENCE_GAP");
+
+        const bySequence = db.prepare(
+          "SELECT event_id, record_class, payload FROM agent_events " +
+          "WHERE agent_id = ? AND boot_id = ? AND sequence = ?"
+        );
+        const byEvent = db.prepare(
+          "SELECT boot_id, sequence, record_class, payload FROM agent_events " +
+          "WHERE agent_id = ? AND event_id = ?"
+        );
+        const insertEvent = db.prepare(
+          `INSERT INTO agent_events
+           (agent_id, host_id, boot_id, event_id, sequence, record_class, payload, received_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+        );
+        const insertAlert = prepareAlertInsert(db);
+        let accepted = 0;
+        let duplicates = 0;
+        for (const record of body.records) {
+          const sequenceRow = bySequence.get(agentId, body.boot_id, record.sequence);
+          const eventRow = byEvent.get(agentId, record.event_id);
+          if (sequenceRow || eventRow) {
+            const exact = sequenceRow?.event_id === record.event_id &&
+              eventRow?.boot_id === body.boot_id && eventRow?.sequence === record.sequence &&
+              sequenceRow.record_class === record.record_class &&
+              sequenceRow.payload === record.payload;
+            if (!exact) throw new Error("BATCH_CONFLICT");
+            duplicates++;
+            continue;
+          }
+          insertEvent.run(
+            agentId, body.host_id, body.boot_id, record.event_id, record.sequence,
+            record.record_class, record.payload, nowMs,
+          );
+          if (record.record_class === "alert") {
+            const parsed = parseAlertLine(record.payload);
+            const row = normalizeAlert(
+              { ...parsed, raw: record.payload },
+              { host_id: body.host_id, hostname: body.hostname || "", boot_id: body.boot_id },
+              nowMs,
+            );
+            row.agent_id = agentId;
+            insertAlert.run(row);
+          }
+          accepted++;
+        }
+        const acknowledged = Math.max(current, body.last_sequence);
+        db.prepare(
+          `INSERT INTO agent_acknowledgements (agent_id, boot_id, acknowledged_sequence)
+           VALUES (?, ?, ?)
+           ON CONFLICT(agent_id, boot_id) DO UPDATE SET
+             acknowledged_sequence = excluded.acknowledged_sequence`
+        ).run(agentId, body.boot_id, acknowledged);
+        db.prepare(
+          `INSERT INTO event_batches
+           (agent_id, boot_id, batch_id, digest, first_sequence, last_sequence,
+            record_count, received_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+        ).run(
+          agentId, body.boot_id, body.batch_id, digest, body.first_sequence,
+          body.last_sequence, body.records.length, nowMs,
+        );
+        db.prepare("UPDATE agents SET last_seen_at = ? WHERE id = ?").run(nowMs, agentId);
+        return { agentId, accepted, duplicates, acknowledged };
+      });
+    } catch (error) {
+      if (error.message === "HOST_BINDING") {
+        return reply.code(403).send({ error: "agent token is not authorized for this host" });
+      }
+      if (error.message === "BATCH_CONFLICT" || error.message === "SEQUENCE_GAP") {
+        return reply.code(409).send({ error: error.message.toLowerCase() });
+      }
+      throw error;
+    }
+    if (result.accepted > 0) {
+      req.user = { id: null, username: `agent:${token.token_id}` };
+      audit(db, req, "ingest.batch", body.host_id,
+        `accepted=${result.accepted} dup=${result.duplicates}`);
+    }
+    return {
+      ok: true,
+      acknowledged_sequence: result.acknowledged,
+      accepted: result.accepted,
+      duplicates: result.duplicates,
+    };
+  });
+
   // Alerts: accepts { alerts: [...] } where items are raw loader lines
   // (strings) or already-parsed objects, plus optional host metadata.
   app.post("/api/v1/ingest/alerts", async (req, reply) => {
@@ -240,17 +424,7 @@ export function registerIngestRoutes(app, db, audit) {
 
     const host = { host_id: hostId, hostname, boot_id: bootId };
     const nowMs = Date.now();
-    const insert = db.prepare(
-      `INSERT OR IGNORE INTO alerts
-       (dedup_hash, agent_id, host_id, hostname, ts, monotonic_ns, received_at, rule_id,
-        rule_name, severity, confidence, author, action_alert, action_block, source,
-        operation, outcome, comm, tgid, process_start_ns, pack_revision, pack_hash,
-        evidence, steps, fields, raw, updated_at)
-       VALUES (@dedup_hash, @agent_id, @host_id, @hostname, @ts, @monotonic_ns, @received_at,
-        @rule_id, @rule_name, @severity, @confidence, @author, @action_alert, @action_block,
-        @source, @operation, @outcome, @comm, @tgid, @process_start_ns, @pack_revision,
-        @pack_hash, @evidence, @steps, @fields, @raw, @received_at)`
-    );
+    const insert = prepareAlertInsert(db);
 
     let accepted = 0;
     let duplicates = 0;

@@ -338,6 +338,29 @@ export function registerApiRoutes(app, db) {
 
   // --- agent enrollment tokens (admin) --------------------------------------
 
+  app.post("/api/agents/enrollment-tokens", async (req, reply) => {
+    if (!authed(req, reply)) return;
+    if (!role(req, reply, "admin")) return;
+    const name = String(req.body?.name ?? "agent").trim().slice(0, 64) || "agent";
+    const seconds = Number(req.body?.expires_in_seconds ?? 900);
+    if (!Number.isSafeInteger(seconds) || seconds < 60 || seconds > 86_400) {
+      return reply.code(400).send({ error: "expires_in_seconds must be 60..86400" });
+    }
+    const tokenId = randomBytes(6).toString("hex");
+    const secret = randomBytes(24).toString("base64url");
+    const createdAt = Date.now();
+    db.prepare(
+      `INSERT INTO enrollment_tokens
+       (token_id, hash, name, created_at, expires_at, created_by)
+       VALUES (?, ?, ?, ?, ?, ?)`
+    ).run(tokenId, createHash("sha256").update(secret).digest("hex"), name,
+      createdAt, createdAt + seconds * 1000, req.user.id);
+    audit(db, req, "agent.enrollment_token.create", tokenId,
+      `name=${name} expires_in_seconds=${seconds}`);
+    return { token: `${tokenId}.${secret}`, token_id: tokenId,
+             expires_at: createdAt + seconds * 1000 };
+  });
+
   app.post("/api/agents/tokens", async (req, reply) => {
     if (!authed(req, reply)) return;
     if (!role(req, reply, "admin")) return;

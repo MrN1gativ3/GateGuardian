@@ -11,6 +11,7 @@ import selectors
 import signal
 import socket
 import sqlite3
+import ssl
 import subprocess
 import sys
 import threading
@@ -65,6 +66,22 @@ def required(name: str) -> str:
 
 def boot_id() -> str:
     return Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
+
+
+def agent_ssl_context(env: dict[str, str] = os.environ) -> ssl.SSLContext | None:
+    certificate = str(env.get("GG_AGENT_CERT", "")).strip()
+    key = str(env.get("GG_AGENT_KEY", "")).strip()
+    ca = str(env.get("GG_SERVER_CA", "")).strip()
+    configured = sum(bool(value) for value in (certificate, key, ca))
+    if not configured:
+        return None
+    if configured != 3:
+        raise ValueError(
+            "GG_AGENT_CERT, GG_AGENT_KEY, and GG_SERVER_CA must be set together"
+        )
+    context = ssl.create_default_context(cafile=ca)
+    context.load_cert_chain(certificate, key)
+    return context
 
 
 def loader_command() -> list[str]:
@@ -289,7 +306,8 @@ class Reporter:
     def __init__(self, server: str, token: str, host_id: str, hostname: str,
                  boot: str, loader: subprocess.Popen[str],
                  outbox_path: str | Path = ":memory:", outbox_max: int = 4096,
-                 integrity: IntegrityMonitor | None = None):
+                 integrity: IntegrityMonitor | None = None,
+                 ssl_context: ssl.SSLContext | None = None):
         self.server = server.rstrip("/")
         self.token = token
         self.host_id = host_id
@@ -298,6 +316,7 @@ class Reporter:
         self.loader = loader
         self.outbox = AlertOutbox(outbox_path, outbox_max)
         self.integrity = integrity
+        self.ssl_context = ssl_context
         self.stop = threading.Event()
         self.started = time.monotonic()
         self.last_cpu_at = self.started
@@ -332,26 +351,33 @@ class Reporter:
         return round(max(cpu, 0.0), 2), rss
 
     def post(self, path: str, payload: dict) -> dict:
+        headers = {"Content-Type": "application/json"}
+        if self.token:
+            headers["Authorization"] = f"Bearer {self.token}"
         request = urllib.request.Request(
             f"{self.server}{path}",
             data=json.dumps(payload, separators=(",", ":")).encode(),
-            headers={"Authorization": f"Bearer {self.token}",
-                     "Content-Type": "application/json"},
+            headers=headers,
             method="POST",
         )
-        with urllib.request.urlopen(request, timeout=4) as response:
+        with urllib.request.urlopen(
+            request, timeout=4, context=self.ssl_context
+        ) as response:
             if response.status != 200:
                 raise RuntimeError(f"server returned HTTP {response.status}")
             body = response.read()
             return json.loads(body) if body else {}
 
     def get(self, path: str) -> dict:
+        headers = {"Authorization": f"Bearer {self.token}"} if self.token else {}
         request = urllib.request.Request(
             f"{self.server}{path}",
-            headers={"Authorization": f"Bearer {self.token}"},
+            headers=headers,
             method="GET",
         )
-        with urllib.request.urlopen(request, timeout=4) as response:
+        with urllib.request.urlopen(
+            request, timeout=4, context=self.ssl_context
+        ) as response:
             if response.status != 200:
                 raise RuntimeError(f"server returned HTTP {response.status}")
             return json.loads(response.read())
@@ -559,7 +585,10 @@ class Reporter:
 def main() -> int:
     try:
         server = required("GG_SERVER")
-        token = required("GG_AGENT_TOKEN")
+        ssl_context = agent_ssl_context()
+        token = os.environ.get("GG_AGENT_TOKEN", "").strip()
+        if not token and ssl_context is None:
+            raise ValueError("GG_AGENT_TOKEN or an agent TLS identity is required")
         host_id = os.environ.get("GG_HOST_ID", "").strip() or Path("/etc/machine-id").read_text().strip()
         outbox_path = (os.environ.get("GG_QUEUE_PATH", "").strip() or
                        "/var/lib/gateguardian/agent/alerts.db")
@@ -573,7 +602,7 @@ def main() -> int:
                                text=True, bufsize=1)
     reporter = Reporter(server, token, host_id, socket.gethostname(), boot_id(), process,
                         outbox_path, outbox_max,
-                        IntegrityMonitor(integrity_targets(command)))
+                        IntegrityMonitor(integrity_targets(command)), ssl_context)
     sender = threading.Thread(target=reporter.run, name="gateguardian-reporter", daemon=True)
     sender.start()
 

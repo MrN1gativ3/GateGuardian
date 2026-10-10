@@ -189,7 +189,19 @@ function batchDigest(body) {
 
 // --- token auth -------------------------------------------------------------
 
-export function authenticateAgent(db, req) {
+export function authenticateAgent(db, req,
+                                  requireCertificate = process.env.GG_REQUIRE_AGENT_MTLS === "1") {
+  const socket = req.raw?.socket;
+  const peer = socket?.getPeerCertificate?.();
+  if (socket?.authorized && peer?.fingerprint256) {
+    const certificate = db.prepare(
+      `SELECT c.*, ('cert:' || c.id) AS token_id
+       FROM agent_certificates c
+       WHERE c.fingerprint = ? AND c.revoked_at IS NULL AND c.expires_at > ?`
+    ).get(peer.fingerprint256, Date.now());
+    if (certificate) return certificate;
+  }
+  if (requireCertificate) return null;
   const header = req.headers.authorization || "";
   if (!header.startsWith("Bearer ")) return null;
   const token = header.slice(7).trim();

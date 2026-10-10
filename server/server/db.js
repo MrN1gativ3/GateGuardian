@@ -61,6 +61,29 @@ CREATE TABLE IF NOT EXISTS agent_tokens (
   revoked_at INTEGER
 );
 
+CREATE TABLE IF NOT EXISTS enrollment_tokens (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  token_id    TEXT NOT NULL UNIQUE,
+  hash        TEXT NOT NULL,
+  name        TEXT NOT NULL,
+  group_name  TEXT NOT NULL DEFAULT '',
+  created_at  INTEGER NOT NULL,
+  expires_at  INTEGER NOT NULL,
+  created_by  INTEGER REFERENCES users(id),
+  consumed_at INTEGER,
+  agent_id    INTEGER REFERENCES agents(id)
+);
+
+CREATE TABLE IF NOT EXISTS agent_certificates (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  agent_id    INTEGER NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+  serial      TEXT NOT NULL UNIQUE,
+  fingerprint TEXT NOT NULL UNIQUE,
+  issued_at   INTEGER NOT NULL,
+  expires_at  INTEGER NOT NULL,
+  revoked_at  INTEGER
+);
+
 CREATE TABLE IF NOT EXISTS alerts (
   id               INTEGER PRIMARY KEY AUTOINCREMENT,
   dedup_hash       TEXT NOT NULL UNIQUE, -- prevents duplicate delivery on retry

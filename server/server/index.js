@@ -11,7 +11,7 @@
 
 import Fastify from "fastify";
 import fastifyCookie from "@fastify/cookie";
-import { createReadStream, existsSync, realpathSync, statSync } from "node:fs";
+import { createReadStream, existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { dirname, extname, join, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -28,6 +28,7 @@ import {
 } from "./auth.js";
 import { registerApiRoutes } from "./api.js";
 import { registerIngestRoutes } from "./ingest.js";
+import { registerEnrollmentRoutes } from "./enrollment.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(__dirname, "..");
@@ -50,7 +51,9 @@ const MIME = {
   ".woff2": "font/woff2",
 };
 
-export function buildServer({ dbPath = DB_PATH, logger = undefined } = {}) {
+export function buildServer({ dbPath = DB_PATH, logger = undefined,
+                              enrollment = enrollmentOptions(),
+                              https = serverTlsOptions() } = {}) {
   const db = openDb(dbPath);
   const loginFailures = new Map();
 
@@ -83,6 +86,7 @@ export function buildServer({ dbPath = DB_PATH, logger = undefined } = {}) {
       : false,
     // Agents on other machines connect here; keep body limits bounded.
     bodyLimit: 4 * 1024 * 1024,
+    https,
   });
 
   // Fastify's default JSON parser is fine; ingest also accepts text/plain
@@ -151,6 +155,7 @@ export function buildServer({ dbPath = DB_PATH, logger = undefined } = {}) {
 
   registerApiRoutes(app, db);
   registerIngestRoutes(app, db, audit);
+  registerEnrollmentRoutes(app, db, audit, enrollment);
 
   // --- static UI ------------------------------------------------------------
 
@@ -182,6 +187,31 @@ export function initialAdminPassword(env = process.env) {
   if (!password) throw new Error("GG_ADMIN_PASSWORD is required for first startup");
   if (password.length < 12) throw new Error("GG_ADMIN_PASSWORD must be at least 12 characters");
   return password;
+}
+
+export function serverTlsOptions(env = process.env) {
+  const cert = String(env.GG_TLS_CERT || "");
+  const key = String(env.GG_TLS_KEY || "");
+  const ca = String(env.GG_AGENT_CA || "");
+  const configured = [cert, key, ca].filter(Boolean).length;
+  if (!configured && env.GG_REQUIRE_AGENT_MTLS !== "1") return undefined;
+  if (configured !== 3) {
+    throw new Error("GG_TLS_CERT, GG_TLS_KEY, and GG_AGENT_CA are required together");
+  }
+  return {
+    cert: readFileSync(cert), key: readFileSync(key), ca: readFileSync(ca),
+    requestCert: true, rejectUnauthorized: false,
+  };
+}
+
+export function enrollmentOptions(env = process.env) {
+  const caCert = String(env.GG_ENROLLMENT_CA_CERT || "");
+  const caKey = String(env.GG_ENROLLMENT_CA_KEY || "");
+  if (!caCert && !caKey) return undefined;
+  if (!caCert || !caKey) {
+    throw new Error("GG_ENROLLMENT_CA_CERT and GG_ENROLLMENT_CA_KEY are required together");
+  }
+  return { caCert, caKey, certificateDays: Number(env.GG_AGENT_CERTIFICATE_DAYS || 30) };
 }
 
 // --- bootstrap --------------------------------------------------------------

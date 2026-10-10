@@ -5,7 +5,7 @@ import { join } from "node:path";
 import test from "node:test";
 
 import { hashPassword, sessionCookieOptions } from "./auth.js";
-import { buildServer, initialAdminPassword, isEntryFor } from "./index.js";
+import { buildServer, initialAdminPassword, isEntryFor, serverTlsOptions } from "./index.js";
 
 
 test("first startup requires an explicit strong administrator password", () => {
@@ -20,6 +20,14 @@ test("first startup requires an explicit strong administrator password", () => {
 test("secure cookies are explicit for TLS deployments", () => {
   assert.equal(sessionCookieOptions({}).secure, false);
   assert.equal(sessionCookieOptions({ GG_SECURE_COOKIES: "1" }).secure, true);
+});
+
+test("mutual TLS mode fails closed when server material is incomplete", () => {
+  assert.throws(
+    () => serverTlsOptions({ GG_REQUIRE_AGENT_MTLS: "1" }),
+    /GG_TLS_CERT, GG_TLS_KEY, and GG_AGENT_CA are required/,
+  );
+  assert.equal(serverTlsOptions({}), undefined);
 });
 
 test("login failures do not lock out valid credentials", async () => {

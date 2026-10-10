@@ -22,6 +22,13 @@ def main() -> None:
     runner = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(runner)
 
+    assert runner.agent_ssl_context({}) is None
+    try:
+        runner.agent_ssl_context({"GG_AGENT_CERT": "/missing/cert"})
+        raise AssertionError("partial TLS configuration was accepted")
+    except ValueError as error:
+        assert "GG_AGENT_CERT" in str(error)
+
     original_monotonic_ns = runner.time.monotonic_ns
     original_time_ns = runner.time.time_ns
     samples = iter((1_000_000_000, 1_000_002_000))

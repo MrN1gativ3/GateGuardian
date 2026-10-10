@@ -120,6 +120,10 @@ Updated: 2026-10-10
   clock-quality handling for monotonic event timestamps.
 - [ ] Monitor agent health and tampering, including collector shutdown, sensor
   detach, unexpected rule/config changes, and sustained event loss.
+  - [x] Report changes or loss of the running agent, loader, sensor objects,
+    configuration, signed rule pack, and public key through agent health.
+  - [ ] Inventory attached BPF links so sensor detachment is distinguishable
+    from ordinary collector shutdown or an offline agent.
 - [ ] Add cgroup/container and PID namespace identity to relevant events.
 - [ ] Version event schemas and rules; define compatibility and migration rules.
 - [ ] Decide whether executable hashes or reputation data are needed and how to

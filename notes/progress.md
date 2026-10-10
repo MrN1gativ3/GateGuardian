@@ -740,6 +740,13 @@ high-confidence file detection rules.
   failure behavior, known blind spots, and safe malware-testing requirements.
 - Kept unresolved production controls visible in the project TODO.
 
+## 2026-10-10 — Agent integrity health
+
+- Added periodic SHA-256 checks for the running agent, loader, sensor objects,
+  configuration, signed rule pack, and rule public key.
+- Integrity changes and unreadable files now appear as a degraded component in
+  the existing agent health view; independent BPF-link inventory remains open.
+
 ## 2026-10-10 — Collector restart regression
 
 - Added a non-root integration check covering a failed loader startup followed

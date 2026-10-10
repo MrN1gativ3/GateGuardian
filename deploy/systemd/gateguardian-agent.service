@@ -9,6 +9,7 @@ User=root
 Group=root
 WorkingDirectory=/opt/gateguardian/current
 EnvironmentFile=/etc/gateguardian/agent.env
+Environment=GG_CONFIG_PATH=/etc/gateguardian/agent.env
 ExecStart=/usr/bin/python3 /opt/gateguardian/current/agent/runner.py
 Restart=on-failure
 RestartSec=3

@@ -40,6 +40,18 @@ def main() -> None:
     )
 
     with tempfile.TemporaryDirectory() as directory:
+        watched = Path(directory) / "agent.env"
+        watched.write_text("GG_BLOCK_MEMORY_EXEC=0\n", encoding="utf-8")
+        integrity = runner.IntegrityMonitor({"config": watched})
+        assert integrity.health()["status"] == "ok"
+        watched.write_text("GG_BLOCK_MEMORY_EXEC=1\n", encoding="utf-8")
+        changed = integrity.health()
+        assert changed["status"] == "degraded"
+        assert changed["metrics"]["changed_config"] == 1
+        watched.unlink()
+        unreadable = integrity.health()
+        assert unreadable["metrics"]["unreadable_config"] == 1
+
         path = Path(directory) / "alerts.db"
         outbox = runner.AlertOutbox(path, max_records=3)
         assert outbox.append(["one", "two"], "boot-old") == 0

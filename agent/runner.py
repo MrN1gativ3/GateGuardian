@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -87,6 +88,57 @@ def loader_command() -> list[str]:
     return command
 
 
+def integrity_targets(command: list[str]) -> dict[str, Path]:
+    targets = {"runner": Path(__file__).resolve(), "loader": Path(command[0])}
+    options = {
+        "--file-object": "file_sensor",
+        "--process-object": "process_sensor",
+        "--network-object": "network_sensor",
+        "--rule-pack": "rule_pack",
+        "--rule-public-key": "rule_public_key",
+    }
+    for index, value in enumerate(command[:-1]):
+        if value in options:
+            targets[options[value]] = Path(command[index + 1])
+    config = os.environ.get("GG_CONFIG_PATH", "").strip()
+    if config:
+        targets["config"] = Path(config)
+    return targets
+
+
+class IntegrityMonitor:
+    """Detect changes to the files that define the running agent."""
+
+    def __init__(self, targets: dict[str, Path]):
+        self.targets = targets
+        self.baseline = {name: self._digest(path) for name, path in targets.items()}
+
+    @staticmethod
+    def _digest(path: Path) -> str | None:
+        try:
+            digest = hashlib.sha256()
+            with path.open("rb") as source:
+                for chunk in iter(lambda: source.read(1024 * 1024), b""):
+                    digest.update(chunk)
+            return digest.hexdigest()
+        except OSError:
+            return None
+
+    def health(self) -> dict:
+        metrics = {"watched": len(self.targets), "changed": 0, "unreadable": 0}
+        for name, path in self.targets.items():
+            current = self._digest(path)
+            if current is None:
+                metrics["unreadable"] += 1
+                metrics[f"unreadable_{name}"] = 1
+            elif self.baseline[name] is None or current != self.baseline[name]:
+                metrics["changed"] += 1
+                metrics[f"changed_{name}"] = 1
+        degraded = metrics["changed"] + metrics["unreadable"]
+        return {"name": "integrity", "status": "degraded" if degraded else "ok",
+                "drops": 0, "metrics": metrics}
+
+
 class AlertOutbox:
     """Bounded disk queue; rows leave only after the server accepts them."""
 
@@ -158,7 +210,8 @@ class AlertOutbox:
 class Reporter:
     def __init__(self, server: str, token: str, host_id: str, hostname: str,
                  boot: str, loader: subprocess.Popen[str],
-                 outbox_path: str | Path = ":memory:", outbox_max: int = 4096):
+                 outbox_path: str | Path = ":memory:", outbox_max: int = 4096,
+                 integrity: IntegrityMonitor | None = None):
         self.server = server.rstrip("/")
         self.token = token
         self.host_id = host_id
@@ -166,6 +219,7 @@ class Reporter:
         self.boot = boot
         self.loader = loader
         self.outbox = AlertOutbox(outbox_path, outbox_max)
+        self.integrity = integrity
         self.stop = threading.Event()
         self.started = time.monotonic()
         self.last_cpu_at = self.started
@@ -258,6 +312,8 @@ class Reporter:
             "queued": queued,
             "metrics": {},
         })
+        if self.integrity:
+            components.append(self.integrity.health())
         drops = sum(item["drops"] for item in components)
         return {
             "host_id": self.host_id,
@@ -322,7 +378,8 @@ def main() -> int:
     process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                text=True, bufsize=1)
     reporter = Reporter(server, token, host_id, socket.gethostname(), boot_id(), process,
-                        outbox_path, outbox_max)
+                        outbox_path, outbox_max,
+                        IntegrityMonitor(integrity_targets(command)))
     sender = threading.Thread(target=reporter.run, name="gateguardian-reporter", daemon=True)
     sender.start()
 

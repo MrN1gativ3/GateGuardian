@@ -17,7 +17,9 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import uuid
 from pathlib import Path
+from typing import NamedTuple
 
 
 ALERT_PREFIXES = ("ALERT ", "RULE_MATCH ")
@@ -139,6 +141,14 @@ class IntegrityMonitor:
                 "drops": 0, "metrics": metrics}
 
 
+class QueuedRecord(NamedTuple):
+    sequence: int
+    event_id: str
+    line: str
+    boot_id: str
+    record_class: str
+
+
 class AlertOutbox:
     """Bounded disk queue; rows leave only after the server accepts them."""
 
@@ -156,47 +166,100 @@ class AlertOutbox:
         self.db.execute(
             "CREATE TABLE IF NOT EXISTS alerts ("
             "id INTEGER PRIMARY KEY AUTOINCREMENT, line TEXT NOT NULL, "
-            "boot_id TEXT NOT NULL DEFAULT '')"
+            "boot_id TEXT NOT NULL DEFAULT '', event_id TEXT NOT NULL DEFAULT '', "
+            "sequence INTEGER NOT NULL DEFAULT 0, "
+            "record_class TEXT NOT NULL DEFAULT 'alert')"
         )
         columns = {row[1] for row in self.db.execute("PRAGMA table_info(alerts)")}
         if "boot_id" not in columns:
             self.db.execute("ALTER TABLE alerts ADD COLUMN boot_id TEXT NOT NULL DEFAULT ''")
+        if "event_id" not in columns:
+            self.db.execute("ALTER TABLE alerts ADD COLUMN event_id TEXT NOT NULL DEFAULT ''")
+        if "sequence" not in columns:
+            self.db.execute("ALTER TABLE alerts ADD COLUMN sequence INTEGER NOT NULL DEFAULT 0")
+        if "record_class" not in columns:
+            self.db.execute(
+                "ALTER TABLE alerts ADD COLUMN record_class TEXT NOT NULL DEFAULT 'alert'"
+            )
+        for row_id, in self.db.execute(
+            "SELECT id FROM alerts WHERE event_id = '' OR sequence = 0 ORDER BY id"
+        ).fetchall():
+            self.db.execute(
+                "UPDATE alerts SET event_id = ?, sequence = ? WHERE id = ?",
+                (str(uuid.uuid4()), row_id, row_id),
+            )
+        self.db.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_alerts_event_id ON alerts(event_id)"
+        )
+        self.db.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_alerts_sequence ON alerts(sequence)"
+        )
+        self.db.execute(
+            "CREATE TABLE IF NOT EXISTS queue_state ("
+            "key TEXT PRIMARY KEY, value INTEGER NOT NULL)"
+        )
+        next_sequence = self.db.execute(
+            "SELECT COALESCE(MAX(sequence), 0) + 1 FROM alerts"
+        ).fetchone()[0]
+        self.db.execute(
+            "INSERT OR IGNORE INTO queue_state (key, value) VALUES ('next_sequence', ?)",
+            (next_sequence,),
+        )
         self.db.commit()
         if self.path != ":memory:":
             os.chmod(self.path, 0o600)
 
-    def append(self, lines: list[str], boot_id: str) -> int:
+    def append(self, lines: list[str], boot_id: str,
+               record_class: str = "alert") -> tuple[int, list[str]]:
         if not lines:
-            return 0
+            return 0, []
+        if record_class not in {"alert", "event", "health"}:
+            raise ValueError("invalid record class")
+        event_ids = [str(uuid.uuid4()) for _ in lines]
         with self.lock, self.db:
-            self.db.executemany(
-                "INSERT INTO alerts (line, boot_id) VALUES (?, ?)",
-                ((line, boot_id) for line in lines),
+            sequence = self.db.execute(
+                "SELECT value FROM queue_state WHERE key = 'next_sequence'"
+            ).fetchone()[0]
+            for event_id, line in zip(event_ids, lines):
+                self.db.execute(
+                    "INSERT INTO alerts "
+                    "(line, boot_id, event_id, sequence, record_class) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (line, boot_id, event_id, sequence, record_class),
+                )
+                sequence += 1
+            self.db.execute(
+                "UPDATE queue_state SET value = ? WHERE key = 'next_sequence'",
+                (sequence,),
             )
             count = self.db.execute("SELECT COUNT(*) FROM alerts").fetchone()[0]
             evicted = max(count - self.max_records, 0)
             if evicted:
                 self.db.execute(
                     "DELETE FROM alerts WHERE id IN "
-                    "(SELECT id FROM alerts ORDER BY id LIMIT ?)", (evicted,)
+                    "(SELECT id FROM alerts "
+                    "ORDER BY CASE record_class WHEN 'alert' THEN 1 ELSE 0 END, sequence "
+                    "LIMIT ?)", (evicted,)
                 )
-        return evicted
+        return evicted, event_ids
 
-    def batch(self, limit: int) -> list[tuple[int, str, str]]:
+    def batch(self, limit: int) -> list[QueuedRecord]:
         with self.lock:
             first = self.db.execute(
                 "SELECT boot_id FROM alerts ORDER BY id LIMIT 1"
             ).fetchone()
             if not first:
                 return []
-            return self.db.execute(
-                "SELECT id, line, boot_id FROM alerts WHERE boot_id = ? "
+            rows = self.db.execute(
+                "SELECT sequence, event_id, line, boot_id, record_class "
+                "FROM alerts WHERE boot_id = ? "
                 "ORDER BY id LIMIT ?", (first[0], limit)
             ).fetchall()
+            return [QueuedRecord(*row) for row in rows]
 
-    def ack_through(self, row_id: int) -> None:
+    def ack_through(self, sequence: int) -> None:
         with self.lock, self.db:
-            self.db.execute("DELETE FROM alerts WHERE id <= ?", (row_id,))
+            self.db.execute("DELETE FROM alerts WHERE sequence <= ?", (sequence,))
 
     def count(self) -> int:
         with self.lock:
@@ -253,7 +316,7 @@ class Reporter:
         self.last_cpu_at = now
         return round(max(cpu, 0.0), 2), rss
 
-    def post(self, path: str, payload: dict) -> None:
+    def post(self, path: str, payload: dict) -> dict:
         request = urllib.request.Request(
             f"{self.server}{path}",
             data=json.dumps(payload, separators=(",", ":")).encode(),
@@ -264,10 +327,14 @@ class Reporter:
         with urllib.request.urlopen(request, timeout=4) as response:
             if response.status != 200:
                 raise RuntimeError(f"server returned HTTP {response.status}")
+            body = response.read()
+            return json.loads(body) if body else {}
 
     def enqueue(self, line: str) -> None:
         try:
-            evicted = self.outbox.append([add_clock_context(line, self.boot)], self.boot)
+            evicted, _ = self.outbox.append(
+                [add_clock_context(line, self.boot)], self.boot
+            )
             with self.lock:
                 if evicted:
                     self.dropped_alerts += evicted
@@ -368,12 +435,28 @@ class Reporter:
             pending = self.outbox.batch(100)
             if pending:
                 try:
-                    self.post("/api/v1/ingest/alerts", {
+                    batch_id = hashlib.sha256(
+                        "|".join(record.event_id for record in pending).encode()
+                    ).hexdigest()
+                    payload = {
+                        "schema_version": 1,
+                        "batch_id": batch_id,
                         "host_id": self.host_id, "hostname": self.hostname,
-                        "boot_id": pending[0][2] or self.boot,
-                        "alerts": [line for _, line, _ in pending],
-                    })
-                    self.outbox.ack_through(pending[-1][0])
+                        "boot_id": pending[0].boot_id or self.boot,
+                        "first_sequence": pending[0].sequence,
+                        "last_sequence": pending[-1].sequence,
+                        "records": [{
+                            "event_id": record.event_id,
+                            "sequence": record.sequence,
+                            "record_class": record.record_class,
+                            "payload": record.line,
+                        } for record in pending],
+                    }
+                    result = self.post("/api/v1/ingest/batches", payload)
+                    acknowledged = int(result.get("acknowledged_sequence", 0))
+                    if not pending[0].sequence <= acknowledged <= pending[-1].sequence:
+                        raise RuntimeError("server returned invalid acknowledgement")
+                    self.outbox.ack_through(acknowledged)
                 except Exception as error:
                     with self.lock:
                         self.last_error = f"server: {error}"[:1024]

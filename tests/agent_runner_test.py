@@ -54,16 +54,24 @@ def main() -> None:
 
         path = Path(directory) / "alerts.db"
         outbox = runner.AlertOutbox(path, max_records=3)
-        assert outbox.append(["one", "two"], "boot-old") == 0
+        evicted, original_ids = outbox.append(["one", "two"], "boot-old", "event")
+        assert evicted == 0
+        assert len(set(original_ids)) == 2
+        assert outbox.append(["important"], "boot-old")[0] == 0
         outbox.close()
 
         outbox = runner.AlertOutbox(path, max_records=3)
-        assert [(line, boot) for _, line, boot in outbox.batch(10)] == [
-            ("one", "boot-old"), ("two", "boot-old")
-        ]
-        outbox.ack_through(outbox.batch(10)[-1][0])
-        assert outbox.append(["three", "four", "five", "six"], "boot-new") == 1
-        assert [line for _, line, _ in outbox.batch(10)] == ["four", "five", "six"]
+        before = outbox.batch(10)
+        assert [record.event_id for record in before[:2]] == original_ids
+        assert [record.sequence for record in before] == [1, 2, 3]
+        evicted, later_ids = outbox.append(["new-alert"], "boot-old")
+        assert evicted == 1
+        after = outbox.batch(10)
+        assert [record.line for record in after] == ["two", "important", "new-alert"]
+        assert [record.sequence for record in after] == [2, 3, 4]
+        assert after[-1].event_id == later_ids[0]
+        assert [record.record_class for record in after] == ["event", "alert", "alert"]
+        outbox.ack_through(after[-1].sequence)
         outbox.close()
 
         legacy_path = Path(directory) / "legacy.db"
@@ -73,7 +81,11 @@ def main() -> None:
         legacy.commit()
         legacy.close()
         migrated = runner.AlertOutbox(legacy_path, max_records=3)
-        assert migrated.batch(1)[0][1:] == ("legacy-alert", "")
+        legacy_record = migrated.batch(1)[0]
+        assert legacy_record.line == "legacy-alert"
+        assert legacy_record.boot_id == ""
+        assert legacy_record.event_id
+        assert legacy_record.sequence == 1
         migrated.close()
 
     reports: list[tuple[str, dict]] = []
@@ -97,7 +109,7 @@ def main() -> None:
     assert components["detection"]["drops"] == 3
     assert components["detection"]["metrics"]["unavailable"] == 100
     assert components["outbox"]["queued"] == 1
-    reporter.outbox.ack_through(reporter.outbox.batch(1)[0][0])
+    reporter.outbox.ack_through(reporter.outbox.batch(1)[0].sequence)
     reporter.outbox.append([
         "ALERT RULE=[OLD] RULE_ID=[GGR-OLD-1] SEVERITY=[high] "
         "MONOTONIC_NS=[122] SOURCE=[process] OPERATION=[exec]"
@@ -107,11 +119,14 @@ def main() -> None:
 
     def post(path, payload):
         nonlocal alert_attempts
-        if path.endswith("/alerts"):
+        if path.endswith("/batches"):
             alert_attempts += 1
             if alert_attempts == 1:
                 raise OSError("server unavailable")
         reports.append((path, payload))
+        if path.endswith("/batches"):
+            return {"acknowledged_sequence": payload["last_sequence"]}
+        return {"ok": True}
 
     reporter.post = post
     reporter.enqueue(
@@ -125,21 +140,25 @@ def main() -> None:
     deadline = time.monotonic() + 3
     while time.monotonic() < deadline:
         paths = {path for path, _ in reports}
-        alert_reports = [body for path, body in reports if path.endswith("/alerts")]
+        alert_reports = [body for path, body in reports if path.endswith("/batches")]
         if "/api/v1/ingest/health" in paths and len(alert_reports) >= 2:
             break
         time.sleep(0.02)
     reporter.stop.set()
     thread.join(timeout=3)
     assert not thread.is_alive()
-    alerts = [body for path, body in reports if path.endswith("/alerts")]
+    alerts = [body for path, body in reports if path.endswith("/batches")]
     assert alerts[0]["host_id"] == "runner-test-host"
     assert alerts[0]["boot_id"] == "boot-old"
     assert alerts[1]["boot_id"] == "test-boot"
-    assert alerts[1]["alerts"][0].startswith("ALERT ")
-    assert "BOOT_ID=[test-boot]" in alerts[1]["alerts"][0]
-    assert "WALL_MS=[" in alerts[1]["alerts"][0]
-    assert "CLOCK_UNCERTAINTY_NS=[" in alerts[1]["alerts"][0]
+    assert alerts[1]["schema_version"] == 1
+    assert alerts[1]["batch_id"]
+    assert alerts[1]["first_sequence"] == alerts[1]["last_sequence"]
+    assert alerts[1]["records"][0]["record_class"] == "alert"
+    assert alerts[1]["records"][0]["payload"].startswith("ALERT ")
+    assert "BOOT_ID=[test-boot]" in alerts[1]["records"][0]["payload"]
+    assert "WALL_MS=[" in alerts[1]["records"][0]["payload"]
+    assert "CLOCK_UNCERTAINTY_NS=[" in alerts[1]["records"][0]["payload"]
     assert alert_attempts == 3
     assert reporter.outbox.count() == 0
     reporter.outbox.close()
@@ -149,9 +168,15 @@ def main() -> None:
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
             size = int(self.headers.get("Content-Length", "0"))
-            received.append((self.path, json.loads(self.rfile.read(size))))
+            payload = json.loads(self.rfile.read(size))
+            received.append((self.path, payload))
             self.send_response(200)
+            self.send_header("Content-Type", "application/json")
             self.end_headers()
+            response = {"ok": True}
+            if self.path == "/api/v1/ingest/batches":
+                response["acknowledged_sequence"] = payload["last_sequence"]
+            self.wfile.write(json.dumps(response).encode())
 
         def log_message(self, _format, *_args):
             pass
@@ -212,9 +237,9 @@ def main() -> None:
                 assert completed.returncode == 0, completed.stderr
 
             alerts = [payload for path, payload in received
-                      if path == "/api/v1/ingest/alerts"]
+                      if path == "/api/v1/ingest/batches"]
             assert len(alerts) == 2
-            assert all(payload["alerts"][0].startswith("ALERT ")
+            assert all(payload["records"][0]["payload"].startswith("ALERT ")
                        for payload in alerts)
             recovered = runner.AlertOutbox(environment["GG_QUEUE_PATH"], 4096)
             assert recovered.count() == 0

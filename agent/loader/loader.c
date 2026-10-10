@@ -6,6 +6,7 @@
 #include "enrichment.h"
 #include "alerts.h"
 #include "rule_files.h"
+#include "link_health.h"
 #include "../rules/embedded_rules.h"
 #include "../rules/rule_runtime.h"
 #include <bpf/libbpf.h>
@@ -370,6 +371,7 @@ static void report_enrichment_stats(void)
 struct sensor {
     struct bpf_object *object;
     struct bpf_link *links[32];
+    struct gg_link_identity identities[32];
     size_t attached;
     int stats_fd;
 };
@@ -385,6 +387,32 @@ static void close_sensor(struct sensor *sensor)
     while (sensor->attached)
         bpf_link__destroy(sensor->links[--sensor->attached]);
     bpf_object__close(sensor->object);
+}
+
+static int check_sensor_links(const struct sensor *sensor, const char *name)
+{
+    for (size_t index = 0; index < sensor->attached; index++) {
+        struct bpf_link_info info = {0};
+        uint32_t size = sizeof(info);
+        int fd = bpf_link__fd(sensor->links[index]);
+        int error = fd < 0 ? fd : bpf_link_get_info_by_fd(fd, &info, &size);
+        struct gg_link_identity current = {
+            .link_id = info.id,
+            .program_id = info.prog_id,
+        };
+        if (error || !gg_link_identity_matches(&sensor->identities[index],
+                                               &current)) {
+            fprintf(stderr,
+                    "Sensor integrity failure: sensor=%s link=%zu "
+                    "expected_link=%u expected_program=%u "
+                    "observed_link=%u observed_program=%u error=%d\n",
+                    name, index, sensor->identities[index].link_id,
+                    sensor->identities[index].program_id, current.link_id,
+                    current.program_id, error);
+            return -1;
+        }
+    }
+    return 0;
 }
 
 static int open_sensor(struct sensor *sensor, const char *path, enum sensor_kind kind,
@@ -488,7 +516,22 @@ static int open_sensor(struct sensor *sensor, const char *path, enum sensor_kind
             fprintf(stderr, "Cannot attach %s\n", bpf_program__name(program));
             return -1;
         }
-        sensor->links[sensor->attached++] = link;
+        struct bpf_link_info info = {0};
+        uint32_t size = sizeof(info);
+        int fd = bpf_link__fd(link);
+        if (fd < 0 || bpf_link_get_info_by_fd(fd, &info, &size) ||
+            !info.id || !info.prog_id) {
+            fprintf(stderr, "Cannot identify attached program %s\n",
+                    bpf_program__name(program));
+            bpf_link__destroy(link);
+            return -1;
+        }
+        sensor->links[sensor->attached] = link;
+        sensor->identities[sensor->attached] = (struct gg_link_identity){
+            .link_id = info.id,
+            .program_id = info.prog_id,
+        };
+        sensor->attached++;
     }
     return 0;
 }
@@ -687,7 +730,10 @@ int main(int argc, char **argv)
             break;
         }
         if (now.tv_sec - last_report >= 5) {
-            if ((files && report_file_stats(file_sensor.stats_fd, values, cpus)) ||
+            if ((files && check_sensor_links(&file_sensor, "file")) ||
+                (processes && check_sensor_links(&process_sensor, "process")) ||
+                (network && check_sensor_links(&network_sensor, "network")) ||
+                (files && report_file_stats(file_sensor.stats_fd, values, cpus)) ||
                 (processes && report_stats(process_sensor.stats_fd, values, cpus)) ||
                 (network && report_network_stats(network_sensor.stats_fd, values, cpus))) {
                 result = 1;

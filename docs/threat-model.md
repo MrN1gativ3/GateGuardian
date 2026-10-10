@@ -43,9 +43,10 @@ during a temporary server outage and expose event loss or degraded sensors.
 
 A fully privileged attacker may stop services, detach BPF links, replace the
 installed binaries or configuration, delete local state, read the agent token,
-or modify the running kernel. Those actions are outside the current prevention
-boundary. Some may become visible through missing heartbeats or future
-tamper-monitoring, but GateGuardian cannot presently guarantee an alert.
+or modify the running kernel. Runtime file and BPF-link changes are now checked
+periodically while the agent remains alive, but a privileged attacker can also
+kill or alter that monitor. GateGuardian therefore cannot guarantee an alert
+after root or kernel compromise.
 
 ## Current security guarantees
 
@@ -64,6 +65,9 @@ tamper-monitoring, but GateGuardian cannot presently guarantee an alert.
   are deduplicated using host, boot, and event identity.
 - Queue eviction, ring-buffer loss, capture failures, policy-read failures, and
   detection-state pressure are reported through health counters.
+- The loader verifies its BPF link and attached-program identities every five
+  seconds. A missing or replaced link produces a specific health diagnostic,
+  stops the collector, and lets systemd restore the complete sensor set.
 
 Monitor-only behavior remains the default. A rule containing `block` is
 accepted only when its complete match can be evaluated by the supported kernel
@@ -79,6 +83,7 @@ process-exec policy. Unsupported block rules are rejected during compilation.
 | Ring buffer or bounded state is full | Events or correlation state may be lost; counters report the loss. |
 | Server is unavailable | Alerts remain in the bounded local queue and replay after reconnect. Oldest alerts are evicted when its configured limit is reached. |
 | Agent or server is stopped | Collection or delivery stops. The dashboard eventually reports the agent offline if the server remains available. |
+| BPF link disappears or changes | The loader reports the affected sensor and link, exits nonzero, and relies on systemd restart to reattach all sensors. |
 | Host clock changes | Kernel ordering still uses monotonic time. Each queued alert carries its mapped wall time and sampling uncertainty; external clock accuracy is not guaranteed. |
 
 ## Known blind spots
@@ -117,8 +122,7 @@ the VM snapshot when the sample may have gained persistence or root access.
 ## Work required before a production claim
 
 The project TODO tracks the remaining controls. The most important security
-work is agent tamper monitoring, sensor-detach detection, mutual endpoint
+work is independent protection of the tamper monitor, mutual endpoint
 authentication, TLS deployment guidance, event-schema compatibility, broader
 response safety, resource-limit testing, supported-kernel documentation, and
 validation against benign and attack-like workloads.
-

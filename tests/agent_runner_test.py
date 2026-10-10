@@ -168,6 +168,8 @@ def main() -> None:
                 "import os,sys\n"
                 "if os.environ.get('GG_FAKE_FAIL') == '1':\n"
                 " print('sensor startup failed', file=sys.stderr, flush=True)\n"
+                " print('Sensor integrity failure: sensor=process link=0', "
+                "file=sys.stderr, flush=True)\n"
                 " raise SystemExit(7)\n"
                 "print('ALERT RULE=[RESTART] RULE_ID=[GGR-TEST-2] "
                 "SEVERITY=[high] MONOTONIC_NS=[1] SOURCE=[process] "
@@ -192,6 +194,15 @@ def main() -> None:
             )
             assert failed.returncode == 7
             assert "sensor startup failed" in failed.stderr
+            failed_health = [payload for path, payload in received
+                             if path == "/api/v1/ingest/health" and
+                             payload.get("last_error", "").startswith(
+                                 "Sensor integrity failure: sensor=process link=0")]
+            assert failed_health, "collector failure was not reported before restart"
+            collector = next(item for item in failed_health[-1]["sensors"]
+                             if item["name"] == "collector")
+            assert collector["status"] == "failed"
+            assert collector["metrics"]["exit_code"] == 7
 
             for _ in range(2):
                 completed = subprocess.run(

@@ -745,7 +745,14 @@ high-confidence file detection rules.
 - Added periodic SHA-256 checks for the running agent, loader, sensor objects,
   configuration, signed rule pack, and rule public key.
 - Integrity changes and unreadable files now appear as a degraded component in
-  the existing agent health view; independent BPF-link inventory remains open.
+  the existing agent health view.
+
+## 2026-10-10 — BPF sensor integrity
+
+- The loader now records every attached BPF link and program identity and
+  verifies them during its existing five-second statistics interval.
+- A detached or replaced link produces a sensor-specific diagnostic, exits the
+  collector for full systemd recovery, and reaches server health before restart.
 
 ## 2026-10-10 — Collector restart regression
 

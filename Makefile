@@ -49,11 +49,12 @@ $(BPF_DIR)/network.bpf.o: $(BPF_DIR)/network.bpf.c $(EVENTS_HDR) $(VMLINUX_HDR)
 		-I$(BPF_DIR) \
 		-c $< -o $@
 
-$(LOADER_DIR)/loader: $(LOADER_DIR)/loader.c $(EVENTS_HDR) $(INC_DIR)/ggr_exec_policy.h $(LOADER_DIR)/output.h $(LOADER_DIR)/normalize.h $(LOADER_DIR)/alerts.c $(LOADER_DIR)/alerts.h $(LOADER_DIR)/enrichment.c $(LOADER_DIR)/enrichment.h $(LOADER_DIR)/file_events.c $(LOADER_DIR)/file_events.h $(LOADER_DIR)/network_events.c $(LOADER_DIR)/network_events.h $(LOADER_DIR)/rule_files.c $(LOADER_DIR)/rule_files.h $(RULES_DIR)/rule_runtime.c $(RULES_DIR)/rule_runtime.h $(RULES_DIR)/rule_pack.c $(RULES_DIR)/rule_parse.c $(RULES_DIR)/rule_schema.c $(RULES_DIR)/rule_compile.c $(RULES_DIR)/rule_event.c $(RULES_DIR)/rule_engine.c $(EMBEDDED_RULES) $(RULES_DIR)/embedded_rules.h
+$(LOADER_DIR)/loader: $(LOADER_DIR)/loader.c $(EVENTS_HDR) $(INC_DIR)/ggr_exec_policy.h $(LOADER_DIR)/output.h $(LOADER_DIR)/normalize.h $(LOADER_DIR)/alerts.c $(LOADER_DIR)/alerts.h $(LOADER_DIR)/enrichment.c $(LOADER_DIR)/enrichment.h $(LOADER_DIR)/file_events.c $(LOADER_DIR)/file_events.h $(LOADER_DIR)/network_events.c $(LOADER_DIR)/network_events.h $(LOADER_DIR)/rule_files.c $(LOADER_DIR)/rule_files.h $(LOADER_DIR)/link_health.c $(LOADER_DIR)/link_health.h $(RULES_DIR)/rule_runtime.c $(RULES_DIR)/rule_runtime.h $(RULES_DIR)/rule_pack.c $(RULES_DIR)/rule_parse.c $(RULES_DIR)/rule_schema.c $(RULES_DIR)/rule_compile.c $(RULES_DIR)/rule_event.c $(RULES_DIR)/rule_engine.c $(EMBEDDED_RULES) $(RULES_DIR)/embedded_rules.h
 	$(CC) $(USER_CFLAGS) \
 		-I$(RULES_DIR) -o $@ $< $(LOADER_DIR)/alerts.c \
 		$(LOADER_DIR)/enrichment.c $(LOADER_DIR)/file_events.c \
 		$(LOADER_DIR)/network_events.c $(LOADER_DIR)/rule_files.c \
+		$(LOADER_DIR)/link_health.c \
 		$(RULES_DIR)/rule_runtime.c \
 		$(RULES_DIR)/rule_pack.c $(RULES_DIR)/rule_parse.c \
 		$(RULES_DIR)/rule_schema.c $(RULES_DIR)/rule_compile.c \
@@ -84,6 +85,7 @@ clean:
 	rm -f $(RULE_TOOLS)
 	rm -f $(LOADER_DIR)/alerts_test
 	rm -f $(LOADER_DIR)/rule_files_test
+	rm -f $(LOADER_DIR)/link_health_test
 	rm -f $(EMBEDDED_RULES)
 
 rule-parse-test: $(RULES_DIR)/rule_parse_test
@@ -129,6 +131,11 @@ rule-files-test: $(LOADER_DIR)/rule_files_test
 
 rule-tests: rule-files-test
 
+link-health-test: $(LOADER_DIR)/link_health_test
+	./$(LOADER_DIR)/link_health_test
+
+rule-tests: link-health-test
+
 ggrpack-cli-test: $(RULES_DIR)/ggrpack
 	python3 tests/ggrpack_cli.py
 
@@ -137,6 +144,10 @@ rule-tests: ggrpack-cli-test
 $(LOADER_DIR)/rule_files_test: $(LOADER_DIR)/rule_files_test.c $(LOADER_DIR)/rule_files.c $(LOADER_DIR)/rule_files.h
 	$(CC) $(TEST_CFLAGS) -I$(RULES_DIR) -I$(LOADER_DIR) -o $@ \
 		$(LOADER_DIR)/rule_files_test.c $(LOADER_DIR)/rule_files.c $(TEST_LDFLAGS)
+
+$(LOADER_DIR)/link_health_test: $(LOADER_DIR)/link_health_test.c $(LOADER_DIR)/link_health.c $(LOADER_DIR)/link_health.h
+	$(CC) $(TEST_CFLAGS) -I$(LOADER_DIR) -o $@ \
+		$(LOADER_DIR)/link_health_test.c $(LOADER_DIR)/link_health.c $(TEST_LDFLAGS)
 
 $(LOADER_DIR)/alerts_test: $(LOADER_DIR)/alerts_test.c $(LOADER_DIR)/alerts.c
 	$(CC) $(TEST_CFLAGS) -I$(RULES_DIR) -I$(INC_DIR) -I$(LOADER_DIR) \
@@ -182,4 +193,4 @@ $(RULES_DIR)/rule_compile_test: $(RULES_DIR)/rule_compile_test.c $(RULES_DIR)/ru
 
 .PHONY: all clean rule-parse-test rule-compile-test rule-engine-test \
 	rule-sequence-test rule-pack-test rule-parity-test rule-runtime-test \
-	alert-test rule-files-test ggrpack-cli-test rule-tests
+	alert-test rule-files-test link-health-test ggrpack-cli-test rule-tests

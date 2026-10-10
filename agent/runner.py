@@ -226,6 +226,7 @@ class Reporter:
         self.last_cpu_ticks: int | None = None
         self.output_records = 0
         self.dropped_alerts = 0
+        self.collector_exit: int | None = None
         self.component_metrics: dict[str, dict[str, int]] = {}
         self.last_error = ""
         self.lock = threading.Lock()
@@ -277,6 +278,10 @@ class Reporter:
                 self.last_error = f"outbox: {error}"[:1024]
 
     def observe_diagnostic(self, line: str) -> None:
+        if line.startswith("Sensor integrity failure:"):
+            with self.lock:
+                self.last_error = line[:1024]
+            return
         component = next((name for prefix, name in STAT_PREFIXES.items()
                           if line.startswith(prefix)), None)
         if not component:
@@ -286,12 +291,21 @@ class Reporter:
         with self.lock:
             self.component_metrics[component] = metrics
 
+    def observe_collector_exit(self, status: int) -> None:
+        with self.lock:
+            self.collector_exit = status
+            suffix = f"collector exited with status {status}"
+            self.last_error = (f"{self.last_error}; {suffix}" if
+                               self.last_error.startswith("Sensor integrity failure:")
+                               else suffix)[:1024]
+
     def health(self) -> dict:
         cpu, rss = self.resources()
         queued = self.outbox.count()
         with self.lock:
             error = self.last_error
             dropped_alerts = self.dropped_alerts
+            collector_exit = self.collector_exit
             components = []
             for name, metrics in sorted(self.component_metrics.items()):
                 loss = sum(metrics.get(key, 0) for key in LOSS_METRICS.get(name, ()))
@@ -314,6 +328,13 @@ class Reporter:
         })
         if self.integrity:
             components.append(self.integrity.health())
+        components.append({
+            "name": "collector",
+            "status": "failed" if collector_exit is not None else "ok",
+            "drops": 0,
+            "metrics": ({"exit_code": collector_exit}
+                        if collector_exit is not None else {}),
+        })
         drops = sum(item["drops"] for item in components)
         return {
             "host_id": self.host_id,
@@ -411,6 +432,12 @@ def main() -> int:
         if process.poll() is not None and not selector.get_map():
             break
     result = process.wait()
+    if result:
+        reporter.observe_collector_exit(result)
+        try:
+            reporter.post("/api/v1/ingest/health", reporter.health())
+        except Exception as error:
+            print(f"Cannot report collector failure: {error}", file=sys.stderr)
     reporter.stop.set()
     sender.join(timeout=6)
     if not sender.is_alive():

@@ -1,6 +1,6 @@
 # GateGuardian project to-do
 
-Updated: 2026-10-09
+Updated: 2026-10-10
 
 ## Current rule-engine milestone
 
@@ -110,7 +110,7 @@ Updated: 2026-10-09
   visible to operators through component health counters.
 - [x] Persist each matched alert before returning to the loader loop so abrupt
   shutdown cannot strand alerts in a temporary memory queue.
-- [ ] Test collector recovery from sensor startup failures and repeated start/stop.
+- [x] Test collector recovery from sensor startup failures and repeated start/stop.
 
 ## Trust and identity
 

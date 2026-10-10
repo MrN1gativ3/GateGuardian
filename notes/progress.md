@@ -726,3 +726,10 @@ high-confidence file detection rules.
 - Root live validation denied absolute, relative, symlink, descriptor, and
   shebang execution. Five policy blocks completed with zero capture or policy
   read failures; normal executable behavior remained available.
+
+## 2026-10-10 — Collector restart regression
+
+- Added a non-root integration check covering a failed loader startup followed
+  by two clean runner starts against the same durable alert outbox.
+- Verified health and alert delivery recover after failure, repeated shutdown
+  leaves the outbox empty, and loader failures remain visible through exit codes.

@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 import importlib.util
+import json
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+import subprocess
+import sys
 import threading
 import time
 import tempfile
@@ -107,7 +111,76 @@ def main() -> None:
     assert alert_attempts == 3
     assert reporter.outbox.count() == 0
     reporter.outbox.close()
-    print("PASS: local agent runner persists, retries, and bounds queued alerts")
+
+    received: list[tuple[str, dict]] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            size = int(self.headers.get("Content-Length", "0"))
+            received.append((self.path, json.loads(self.rfile.read(size))))
+            self.send_response(200)
+            self.end_headers()
+
+        def log_message(self, _format, *_args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server_thread = threading.Thread(target=server.serve_forever)
+    server_thread.start()
+    try:
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            fake_loader = directory / "fake-loader.py"
+            fake_loader.write_text(
+                "#!/usr/bin/env python3\n"
+                "import os,sys\n"
+                "if os.environ.get('GG_FAKE_FAIL') == '1':\n"
+                " print('sensor startup failed', file=sys.stderr, flush=True)\n"
+                " raise SystemExit(7)\n"
+                "print('ALERT RULE=[RESTART] RULE_ID=[GGR-TEST-2] "
+                "SEVERITY=[high] MONOTONIC_NS=[1] SOURCE=[process] "
+                "OPERATION=[exec]', flush=True)\n"
+                "print('Process telemetry totals: buffer_full=0 capture_failures=0', "
+                "file=sys.stderr, flush=True)\n",
+                encoding="utf-8",
+            )
+            fake_loader.chmod(0o755)
+            environment = os.environ.copy()
+            environment.update({
+                "GG_SERVER": f"http://127.0.0.1:{server.server_port}",
+                "GG_AGENT_TOKEN": "test.token",
+                "GG_HOST_ID": "restart-test-host",
+                "GG_LOADER": str(fake_loader),
+                "GG_QUEUE_PATH": str(directory / "restart-alerts.db"),
+            })
+            failed_environment = environment | {"GG_FAKE_FAIL": "1"}
+            failed = subprocess.run(
+                [sys.executable, ROOT / "agent/runner.py"], env=failed_environment,
+                text=True, capture_output=True, timeout=10,
+            )
+            assert failed.returncode == 7
+            assert "sensor startup failed" in failed.stderr
+
+            for _ in range(2):
+                completed = subprocess.run(
+                    [sys.executable, ROOT / "agent/runner.py"], env=environment,
+                    text=True, capture_output=True, timeout=10,
+                )
+                assert completed.returncode == 0, completed.stderr
+
+            alerts = [payload for path, payload in received
+                      if path == "/api/v1/ingest/alerts"]
+            assert len(alerts) == 2
+            assert all(payload["alerts"][0].startswith("ALERT ")
+                       for payload in alerts)
+            recovered = runner.AlertOutbox(environment["GG_QUEUE_PATH"], 4096)
+            assert recovered.count() == 0
+            recovered.close()
+    finally:
+        server.shutdown()
+        server.server_close()
+        server_thread.join()
+    print("PASS: runner persistence, retries, startup failure, and repeated restarts")
 
 
 if __name__ == "__main__":

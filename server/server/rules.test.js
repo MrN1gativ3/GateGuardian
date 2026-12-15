@@ -32,6 +32,13 @@ test("admins can import, edit, and export enabled GGR sources", async (t) => {
   assert.equal(one.enabled, false);
   assert.equal((await send("PATCH", "/" + one.id, {enabled:true})).statusCode, 200);
   assert.equal((await send("PATCH", "/" + two.id, {source:a.source})).statusCode, 400);
+  // A different rule name carrying an already-used metadata ID is rejected on
+  // its own, not merely as a side effect of duplicating the rule name above.
+  const clash = {name:"clash.ggr", source:source("CLASH", "GGR-TEST-0001")};
+  const rejected = await send("POST", "/import", {files:[clash]});
+  assert.equal(rejected.statusCode, 400);
+  assert.match(rejected.json().error, /duplicate rule name or metadata id/);
+  assert.deepEqual((await send("GET")).json().rules.map((rule) => rule.name), ["one.ggr", "two.ggr"]);
   const edited = source("ONE_EDITED", "GGR-TEST-0001");
   assert.equal((await send("PATCH", "/" + one.id, {source:edited})).statusCode, 200);
   const exported = await send("GET", "/enabled.ggr");

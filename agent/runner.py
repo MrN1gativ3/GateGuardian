@@ -49,7 +49,9 @@ LOSS_METRICS = {
     "network": {"buffer_full", "capture_failures", "tracking_failures",
                 "unmatched_exits"},
     "detection": {"evaluation_errors", "sequence_evicted", "search_limited"},
-    "hunt": {"rate_limited"},
+    # Hunt has no loss metrics. Its rate_limited counter is deliberate
+    # throttling of an opt-in search, so it stays visible in the metrics but
+    # must not mark the component degraded.
 }
 
 

@@ -16,6 +16,11 @@
 #define GG_ACTION_BLOCK 2u
 #define GG_INTERNAL_CORRELATION_WINDOW_NS (10ULL * 60ULL * 1000000000ULL)
 #define GG_RULE_IMAGE_MAGIC 0x47524731u
+/* Compiled rule images live only in a sealed memfd for the life of one
+ * collector process; signed packs carry GGR source and are recompiled at
+ * load. This version therefore guards a compile/runtime pair inside a single
+ * build, not any on-disk format, so bumping it does not invalidate .ggp
+ * packs. It must still match, or the engine refuses the image. */
 #define GG_RULE_IMAGE_VERSION 2u
 enum gg_source_kind {
     GG_SOURCE_FILE,

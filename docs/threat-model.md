@@ -21,7 +21,7 @@ root-owned GateGuardian files, and rule-signing key are trustworthy.
 | --- | --- |
 | eBPF programs, links, and policy maps | Loaded by the root agent. The kernel verifier and BPF LSM enforce their behavior. |
 | Agent and loader | Installed under `/opt/gateguardian`; their integrity depends on root-owned installation files and the host OS. |
-| Rules | Embedded rules are part of the release. External packs require a trusted Ed25519 public key, a valid signature, secure ownership and permissions, and a nondecreasing revision. |
+| Rules | A signed pack is the only source of GGR rules; without one the collector runs with zero active rules. A pack requires a trusted Ed25519 public key, a valid signature, secure ownership and permissions, and a nondecreasing revision. |
 | Signing key | Kept offline from endpoints. Anyone holding it can publish trusted rules. |
 | Configuration and public key | Stored under `/etc/gateguardian` and trusted because they are root-owned. |
 | Queue and revision state | Stored under `/var/lib/gateguardian`. The alert queue is bounded and mode `0600`; revision state prevents ordinary rule rollback. |

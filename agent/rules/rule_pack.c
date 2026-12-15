@@ -447,7 +447,7 @@ const struct gg_rule_image *gg_rule_image_map(int sealed_fd, size_t sealed_size)
     if (mapped == MAP_FAILED)
         return MAP_FAILED;
     image = mapped;
-    if (image->magic != GG_RULE_IMAGE_MAGIC || image->version != 1 ||
+    if (image->magic != GG_RULE_IMAGE_MAGIC || image->version != GG_RULE_IMAGE_VERSION ||
         image->total_size != sealed_size || image->rule_count > GG_MAX_RULES ||
         image->step_count > GG_MAX_RULES * GG_MAX_RULE_STEPS ||
         image->node_count > GG_MAX_RULES * GG_MAX_RULE_STEPS *

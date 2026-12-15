@@ -61,9 +61,7 @@ struct file_event {
     char comm[16];
     /* Full path for file hooks; parent path + basename for directory hooks. */
     char path[4096];
-    char new_path[4096];
     char file_name[256];
-    char new_file_name[256];
 
     uint64_t inode;
     uint64_t dev;
@@ -80,7 +78,19 @@ struct file_event {
     uint32_t owner_valid;
     uint32_t rdev; /* Device-node number, separate from filesystem dev. */
     int lsm_ret; /* Prior BPF LSM decision, not syscall outcome. */
+    uint32_t reserved; /* Align the optional tail to a ring buffer word. */
+    /* Only rename, hard link, and symlink records carry this tail. */
+    char new_path[4096];
+    char new_file_name[256];
 };
+
+#define GG_FILE_EVENT_BASE_SIZE __builtin_offsetof(struct file_event, new_path)
+
+static inline unsigned int gg_file_event_size(uint32_t type)
+{
+    return type == FILE_RENAME || type == FILE_LINK || type == FILE_SYMLINK ?
+        sizeof(struct file_event) : GG_FILE_EVENT_BASE_SIZE;
+}
 
 enum process_capture_error {
     PROCESS_METADATA_ERROR = 1,
@@ -209,6 +219,7 @@ enum network_capture_error {
     NETWORK_METADATA_ERROR = 1,
     NETWORK_ADDRESS_ERROR = 2,
     NETWORK_PROTOCOL_ERROR = 4,
+    NETWORK_ADDRESS_NOT_REQUESTED = 8,
 };
 
 enum network_stat_index {

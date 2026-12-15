@@ -34,7 +34,14 @@ struct process_identity {
     char command_line[ENRICHMENT_COMMAND_LINE_CAPACITY];
 };
 
+struct enrichment_proc_retry {
+    uint64_t process_start_ns;
+    uint64_t retry_at_ns;
+    uint32_t tgid;
+};
+
 struct enrichment_cache {
+    struct enrichment_proc_retry proc_retry[1024];
     struct process_identity processes[ENRICHMENT_PROCESS_CAPACITY];
     uint64_t hits;
     uint64_t misses;

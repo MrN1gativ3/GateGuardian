@@ -9,6 +9,7 @@ struct matches {
     size_t count;
     uint8_t actions;
     char id[64];
+    char mitre[64];
 };
 
 static void record(const struct gg_rule_match *match, void *opaque)
@@ -19,6 +20,10 @@ static void record(const struct gg_rule_match *match, void *opaque)
     assert(match->metadata_id_size < sizeof(matches->id));
     memcpy(matches->id, match->metadata_id, match->metadata_id_size);
     matches->id[match->metadata_id_size] = 0;
+    assert(match->mitre_size < sizeof(matches->mitre));
+    if (match->mitre_size)
+        memcpy(matches->mitre, match->mitre, match->mitre_size);
+    matches->mitre[match->mitre_size] = 0;
 }
 
 static struct gg_rule_image *compile_rules(const char *source)
@@ -73,7 +78,7 @@ static void test_match_or_and_exclude(void)
 {
     static const char source[] =
         "version 1; rule FILE_RULE {"
-        " Metadata { id \"GGR-FILE-0001\"; author \"GateGuardian\"; severity high; confidence high; mitre [\"T1059.004\"]; }"
+        " Metadata { id \"GGR-FILE-0001\"; author \"GateGuardian\"; severity high; confidence high; mitre [\"T1059.004\", \"T1105\"]; }"
         " Match file { file.name = [\"*.sh\", \"*.py\"]; file.path = \"/tmp/*\"; operation = [\"create\", \"write\"]; }"
         " Exclude file { process.name = \"trusted\"; process.path = \"/opt/trusted\"; }"
         " Action { alert; } }";
@@ -89,6 +94,7 @@ static void test_match_or_and_exclude(void)
     assert(matches.count == 1);
     assert(matches.actions == GG_ACTION_ALERT);
     assert(strcmp(matches.id, "GGR-FILE-0001") == 0);
+    assert(strcmp(matches.mitre, "T1059.004,T1105") == 0);
 
     file_event(&event, 40000000000ULL, "write", "/tmp/payload.sh", 21);
     set_string(&event, GG_FIELD_PROCESS_NAME, "trusted", GG_VALUE_STRING);
@@ -162,6 +168,13 @@ static void test_public_event_fields(void)
     assert(value.integer == 443);
     assert(gg_event_get(&view, GG_FIELD_NETWORK_PROTOCOL, &value));
     assert(value.string.size == 3 && !memcmp(value.string.data, "tcp", 3));
+
+    network.type = NETWORK_ACCEPT;
+    network.capture_errors = NETWORK_ADDRESS_NOT_REQUESTED;
+    assert(gg_event_from_network(&network, &view, &scratch) == 0);
+    assert(gg_event_get(&view, GG_FIELD_NETWORK_PROTOCOL, &value));
+    assert(value.string.size == 3 && !memcmp(value.string.data, "tcp", 3));
+    assert(!gg_event_get(&view, GG_FIELD_NETWORK_ADDRESS, &value));
 }
 
 static void test_operation_all_same_object(void)

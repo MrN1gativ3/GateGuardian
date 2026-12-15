@@ -16,6 +16,7 @@
 #define GG_ACTION_BLOCK 2u
 #define GG_INTERNAL_CORRELATION_WINDOW_NS (10ULL * 60ULL * 1000000000ULL)
 #define GG_RULE_IMAGE_MAGIC 0x47524731u
+#define GG_RULE_IMAGE_VERSION 2u
 enum gg_source_kind {
     GG_SOURCE_FILE,
     GG_SOURCE_PROCESS,
@@ -205,6 +206,7 @@ struct gg_compiled_step {
     uint32_t operation_all_mask;
 };
 struct gg_compiled_rule {
+    uint32_t mitre_offset, mitre_size;
     uint32_t identifier_offset, identifier_size, author_offset, author_size;
     uint32_t metadata_id_offset, metadata_id_size;
     uint32_t title_offset, title_size, description_offset, description_size;

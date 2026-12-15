@@ -794,6 +794,16 @@ static bool compile_rule(struct builder *builder,
         !append_compiled_step(builder, syntax, &syntax->match, rule,
                               diagnostics))
         return false;
+    for (index = 0; index < syntax->mitre_count; index++) {
+        struct gg_text comma = {.data = (uint8_t *)",", .size = 1};
+        uint32_t offset, size;
+        if ((index && !append_string(builder, &comma, &offset, &size)) ||
+            !append_string(builder, &syntax->mitre[index], &offset, &size))
+            return false;
+        if (!index)
+            rule->mitre_offset = offset;
+        rule->mitre_size += size + (index != 0);
+    }
     for (index = 0; index < syntax->next_count; index++)
         if (!append_compiled_step(builder, syntax, &syntax->next[index], rule,
                                   diagnostics))
@@ -837,7 +847,7 @@ static struct gg_rule_image *finish_image(struct builder *builder,
     if (!image)
         return NULL;
     image->magic = GG_RULE_IMAGE_MAGIC;
-    image->version = 1;
+    image->version = GG_RULE_IMAGE_VERSION;
     image->total_size = (uint32_t)total;
     image->rule_count = (uint32_t)builder->rule_count;
     image->step_count = (uint32_t)builder->step_count;
@@ -856,6 +866,8 @@ static struct gg_rule_image *finish_image(struct builder *builder,
         rule->identifier_offset += image->strings_offset;
         rule->metadata_id_offset += image->strings_offset;
         rule->author_offset += image->strings_offset;
+        if (rule->mitre_size)
+            rule->mitre_offset += image->strings_offset;
     }
     for (index = 0; index < builder->node_count; index++)
         if (builder->nodes[index].value_size)

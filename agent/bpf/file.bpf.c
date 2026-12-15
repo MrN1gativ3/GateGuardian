@@ -4,16 +4,18 @@
 #include <bpf/bpf_tracing.h>
 #include <bpf/bpf_core_read.h>
 
+extern int bpf_path_d_path(const struct path *path, char *buf,
+                           size_t buf__sz) __weak __ksym;
+
 #define MAY_WRITE 0x02
 #define MAY_READ 0x04
 
 /* Kernel producers submit records here; the userspace loader consumes them. */
 struct {
     __uint(type, BPF_MAP_TYPE_RINGBUF);
-    /* 4096-byte paths make records ~8.8 KiB. Desktop startup bursts exceeded
-     * 4 MiB in live checks; 16 MiB holds roughly 1,900 queued records. */
-    __uint(max_entries, 16 * 1024 * 1024);
-} eventsBuffer SEC(".maps");
+    /* Keep burst headroom without reserving the second path for single-path events. */
+    __uint(max_entries, 32 * 1024 * 1024);
+} fileEventsV2 SEC(".maps");
 
 /* Keep statistics per CPU so producers do not share one hot counter. */
 struct {
@@ -55,15 +57,17 @@ static __always_inline struct file_event *reserve_event(__u32 type, int ret)
     __u32 *ignored = bpf_map_lookup_elem(&ignoredTgid, &key);
     if (ignored && *ignored && *ignored == (__u32)(ids >> 32))
         return NULL;
-    struct file_event *event = bpf_ringbuf_reserve(&eventsBuffer, sizeof(*event), 0);
+    unsigned int size = gg_file_event_size(type);
+    struct file_event *event = bpf_ringbuf_reserve(&fileEventsV2, size, 0);
     if (!event) {
         count_stat(FILE_STAT_BUFFER_FULL);
         return NULL;
     }
     /* Volatile stores prevent clang lowering this large clear to memset. */
-    _Static_assert(sizeof(*event) % sizeof(__u64) == 0, "event alignment");
+    _Static_assert(sizeof(*event) % sizeof(__u64) == 0 &&
+                   GG_FILE_EVENT_BASE_SIZE % sizeof(__u64) == 0, "event alignment");
     volatile __u64 *words = (volatile __u64 *)event;
-    for (__u32 i = 0; i < sizeof(*event) / sizeof(*words); i++)
+    for (__u32 i = 0; i < size / sizeof(*words); i++)
         words[i] = 0;
     /* Helpers pack two 32-bit IDs: thread/user low, process/group high. */
     event->pid = (__u32)ids;
@@ -85,7 +89,14 @@ static __always_inline void capture_path(struct file_event *event,
                                          const struct path *path, bool destination)
 {
     char *buffer = destination ? event->new_path : event->path;
-    if (bpf_d_path((struct path *)path, buffer, sizeof(event->path)) < 0) {
+    long copied;
+
+    /* Newer kernels restrict the legacy helper at hooks such as file_permission. */
+    if (bpf_ksym_exists(bpf_path_d_path))
+        copied = bpf_path_d_path(path, buffer, sizeof(event->path));
+    else
+        copied = bpf_d_path((struct path *)path, buffer, sizeof(event->path));
+    if (copied < 0) {
         buffer[0] = '\0';
         event->capture_errors |= destination ? FILE_NEW_PATH_ERROR : FILE_PATH_ERROR;
     }
@@ -123,7 +134,11 @@ static __always_inline void capture_inode(struct file_event *event, struct dentr
 /* Count incomplete records, but keep them available to the collector. */
 static __always_inline void submit_event(struct file_event *event)
 {
-    if (event->capture_errors)
+    __u32 errors = event->capture_errors;
+    /* The hard-link hook never supplies the source mount. */
+    if (event->type == FILE_LINK)
+        errors &= ~FILE_PATH_ERROR;
+    if (errors)
         count_stat(FILE_STAT_CAPTURE_FAILURE);
     bpf_ringbuf_submit(event, 0);
 }

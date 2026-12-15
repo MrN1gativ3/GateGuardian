@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Run with sudo; verify completed loopback network events without external traffic."""
+import ctypes
 import os
 from pathlib import Path
 import re
@@ -47,6 +48,12 @@ def main():
                 accepted, _ = server.accept()
                 accepted.close()
                 client.close()
+                with socket.create_connection(("127.0.0.1", port)):
+                    libc = ctypes.CDLL(None, use_errno=True)
+                    accepted_without_address = libc.accept(server.fileno(), None, None)
+                    if accepted_without_address < 0:
+                        raise OSError(ctypes.get_errno(), "accept without peer address")
+                    os.close(accepted_without_address)
                 server.close()
 
                 ipv6_port = None
@@ -100,6 +107,11 @@ def main():
                    f"Missing blocking connect; observed own records: {own}"
             assert any(kind == "ACCEPT" and value.get("RESULT") == "success" and
                        "ACCEPTED_FD" in value for kind, value in own), "Missing accept"
+            assert any(kind == "ACCEPT" and value.get("RESULT") == "success" and
+                       value.get("ACCEPTED_FD") == str(accepted_without_address) and
+                       value.get("ADDRESS") == "unavailable" and
+                       value.get("CAPTURE_ERRORS") == "8" and value.get("PROTOCOL") == "tcp"
+                       for kind, value in own), "Addressless accept incorrectly lost metadata"
             if ipv6_port is not None:
                 assert any(kind == "CONNECT" and value.get("RESULT") == "success" and
                            value.get("FAMILY") == "IPv6" and value.get("ADDRESS") == "::1" and

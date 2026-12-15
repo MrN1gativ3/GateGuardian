@@ -10,8 +10,6 @@ BPF_DIR    := agent/bpf
 LOADER_DIR := agent/loader
 INC_DIR    := agent/include
 RULES_DIR  := agent/rules
-RULE_SOURCE := $(if $(wildcard rules/custom/active.ggr),rules/custom/active.ggr,rules/default.ggr)
-EMBEDDED_RULES := $(RULES_DIR)/embedded_rules.c
 
 ifeq ($(SANITIZE),1)
 TEST_CFLAGS := -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer
@@ -31,8 +29,6 @@ RULE_TOOLS := $(RULES_DIR)/ggrcheck $(RULES_DIR)/ggrpack
 
 all: $(BPF_OBJS) $(LOADERS) $(RULE_TOOLS)
 
-$(EMBEDDED_RULES): $(RULE_SOURCE) tools/embed_rule_source.py $(RULES_DIR)/embedded_rules.h
-	python3 tools/embed_rule_source.py $(RULE_SOURCE) $@
 
 $(BPF_DIR)/file.bpf.o: $(BPF_DIR)/file.bpf.c $(EVENTS_HDR) $(VMLINUX_HDR)
 	$(CLANG) $(BPF_CFLAGS) \
@@ -49,7 +45,7 @@ $(BPF_DIR)/network.bpf.o: $(BPF_DIR)/network.bpf.c $(EVENTS_HDR) $(VMLINUX_HDR)
 		-I$(BPF_DIR) \
 		-c $< -o $@
 
-$(LOADER_DIR)/loader: $(LOADER_DIR)/loader.c $(EVENTS_HDR) $(INC_DIR)/ggr_exec_policy.h $(LOADER_DIR)/output.h $(LOADER_DIR)/normalize.h $(LOADER_DIR)/alerts.c $(LOADER_DIR)/alerts.h $(LOADER_DIR)/enrichment.c $(LOADER_DIR)/enrichment.h $(LOADER_DIR)/file_events.c $(LOADER_DIR)/file_events.h $(LOADER_DIR)/network_events.c $(LOADER_DIR)/network_events.h $(LOADER_DIR)/rule_files.c $(LOADER_DIR)/rule_files.h $(LOADER_DIR)/link_health.c $(LOADER_DIR)/link_health.h $(RULES_DIR)/rule_runtime.c $(RULES_DIR)/rule_runtime.h $(RULES_DIR)/rule_pack.c $(RULES_DIR)/rule_parse.c $(RULES_DIR)/rule_schema.c $(RULES_DIR)/rule_compile.c $(RULES_DIR)/rule_event.c $(RULES_DIR)/rule_engine.c $(EMBEDDED_RULES) $(RULES_DIR)/embedded_rules.h
+$(LOADER_DIR)/loader: $(LOADER_DIR)/loader.c $(EVENTS_HDR) $(INC_DIR)/ggr_exec_policy.h $(LOADER_DIR)/output.h $(LOADER_DIR)/normalize.h $(LOADER_DIR)/alerts.c $(LOADER_DIR)/alerts.h $(LOADER_DIR)/enrichment.c $(LOADER_DIR)/enrichment.h $(LOADER_DIR)/file_events.c $(LOADER_DIR)/file_events.h $(LOADER_DIR)/network_events.c $(LOADER_DIR)/network_events.h $(LOADER_DIR)/rule_files.c $(LOADER_DIR)/rule_files.h $(LOADER_DIR)/link_health.c $(LOADER_DIR)/link_health.h $(RULES_DIR)/rule_runtime.c $(RULES_DIR)/rule_runtime.h $(RULES_DIR)/rule_pack.c $(RULES_DIR)/rule_parse.c $(RULES_DIR)/rule_schema.c $(RULES_DIR)/rule_compile.c $(RULES_DIR)/rule_event.c $(RULES_DIR)/rule_engine.c
 	$(CC) $(USER_CFLAGS) \
 		-I$(RULES_DIR) -o $@ $< $(LOADER_DIR)/alerts.c \
 		$(LOADER_DIR)/enrichment.c $(LOADER_DIR)/file_events.c \
@@ -59,7 +55,7 @@ $(LOADER_DIR)/loader: $(LOADER_DIR)/loader.c $(EVENTS_HDR) $(INC_DIR)/ggr_exec_p
 		$(RULES_DIR)/rule_pack.c $(RULES_DIR)/rule_parse.c \
 		$(RULES_DIR)/rule_schema.c $(RULES_DIR)/rule_compile.c \
 		$(RULES_DIR)/rule_event.c $(RULES_DIR)/rule_engine.c \
-		$(EMBEDDED_RULES) $(LIBS) -lcrypto
+		$(LIBS) -lcrypto
 
 $(RULES_DIR)/ggrcheck: $(RULES_DIR)/ggrcheck.c $(RULES_DIR)/rule_parse.c $(RULES_DIR)/rule_schema.c $(RULES_DIR)/rule_compile.c $(RULES_DIR)/rules.h $(RULES_DIR)/rules_internal.h
 	$(CC) $(USER_CFLAGS) -I$(RULES_DIR) -o $@ \
@@ -86,7 +82,6 @@ clean:
 	rm -f $(LOADER_DIR)/alerts_test
 	rm -f $(LOADER_DIR)/rule_files_test
 	rm -f $(LOADER_DIR)/link_health_test
-	rm -f $(EMBEDDED_RULES)
 
 rule-parse-test: $(RULES_DIR)/rule_parse_test
 	./$(RULES_DIR)/rule_parse_test

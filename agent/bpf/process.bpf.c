@@ -9,7 +9,7 @@
 /* Kernel producers submit records here; the userspace loader consumes them. */
 struct {
     __uint(type, BPF_MAP_TYPE_RINGBUF);
-    __uint(max_entries, 1024 * 1024);
+    __uint(max_entries, 8 * 1024 * 1024);
 } processEventsBuffer SEC(".maps");
 
 /* Keep statistics per CPU so producers do not share one hot counter. */

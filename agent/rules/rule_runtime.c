@@ -103,8 +103,10 @@ static int observe(struct gg_rule_runtime *runtime,
                    const struct gg_event_view *view,
                    gg_match_fn callback, void *context)
 {
-    if (!runtime || !runtime->image)
+    if (!runtime)
         return -EINVAL;
+    if (!runtime->image)
+        return 0;
     return gg_engine_observe(&runtime->engine, view, callback, context);
 }
 

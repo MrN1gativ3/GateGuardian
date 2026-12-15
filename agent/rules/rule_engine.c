@@ -576,13 +576,14 @@ static bool candidate_objects_equal(const struct gg_sequence_candidate *left,
            object_equal(left_object, right_object);
 }
 
-/* Correlation keys remain private. Adjacent stages must share a process,
- * process lineage, or executable/file identity. */
+/* Adjacent stages use stable process, lineage, and filesystem identities. */
 static bool candidates_related(const struct gg_sequence_candidate *left,
                                const struct gg_sequence_candidate *right)
 {
     return candidate_objects_equal(left, GG_FIELD_ACTOR,
                                    right, GG_FIELD_ACTOR) ||
+           candidate_objects_equal(left, GG_FIELD_FILE,
+                                   right, GG_FIELD_FILE) ||
            candidate_objects_equal(left, GG_FIELD_FILE,
                                    right, GG_FIELD_EXECUTABLE) ||
            candidate_objects_equal(left, GG_FIELD_EXECUTABLE,
@@ -712,8 +713,11 @@ static struct gg_sequence_candidate *store_sequence_candidate(
         index = oldest;
     if (index == SIZE_MAX)
         return NULL;
-    if (engine->sequence[index].used)
+    if (engine->sequence[index].used) {
+        const struct gg_sequence_candidate *evicted = &engine->sequence[index];
         engine->totals.sequence_evicted++;
+        engine->sequence_evictions_by_stage[evicted->rule_index][evicted->step_index]++;
+    }
     engine->sequence[index] = *candidate;
     return &engine->sequence[index];
 }
@@ -872,6 +876,10 @@ static void emit_sequence(struct sequence_search *search)
     match.author = (const uint8_t *)search->engine->image +
                    search->rule->author_offset;
     match.author_size = search->rule->author_size;
+    if (search->rule->mitre_size) {
+        match.mitre = (const uint8_t *)search->engine->image + search->rule->mitre_offset;
+        match.mitre_size = search->rule->mitre_size;
+    }
     match.severity = (enum gg_severity)search->rule->severity;
     match.confidence = (enum gg_confidence)search->rule->confidence;
     match.actions = search->rule->actions;
@@ -906,7 +914,13 @@ static void search_sequence(struct sequence_search *search, size_t step_index,
             emit_sequence(search);
         return;
     }
-    for (index = 0; index < search->engine->sequence_capacity; index++) {
+    size_t first = 0, end = search->engine->sequence_capacity;
+    /* Only chains that include this observation can emit on this pass. */
+    if (step_index == search->inserted->step_index) {
+        first = (size_t)(search->inserted - search->engine->sequence);
+        end = first + 1;
+    }
+    for (index = first; index < end; index++) {
         struct gg_sequence_candidate *candidate =
             &search->engine->sequence[index];
         if (!candidate->used || candidate->rule_index != search->rule_index ||
@@ -958,9 +972,6 @@ static int observe_sequence(struct gg_engine *engine,
     size_t step_index;
     int emitted = 0;
 
-    if (event->timestamp > engine->sequence_watermark)
-        engine->sequence_watermark = event->timestamp;
-    expire_sequence_candidates(engine, rules);
     if (engine->sequence_watermark > rule->window_ns &&
         event->timestamp < engine->sequence_watermark - rule->window_ns) {
         engine->totals.sequence_expired++;
@@ -984,6 +995,10 @@ static int observe_sequence(struct gg_engine *engine,
         result = evaluate(&evaluation, step->root_node);
         if (!result.available || !result.boolean)
             continue;
+        if (engine->sequence_expiry_watermark != engine->sequence_watermark) {
+            expire_sequence_candidates(engine, rules);
+            engine->sequence_expiry_watermark = engine->sequence_watermark;
+        }
         fill_candidate(&value, rule_index, (uint8_t)step_index,
                        observation_id, event, &local_match);
         stored = accumulate_operations(engine, &value, event,
@@ -1034,7 +1049,7 @@ static void invalidate_previous_image(struct gg_engine *engine,
 
 int gg_engine_init(struct gg_engine *engine, const struct gg_rule_image *image)
 {
-    if (!engine || !image || image->version != 1)
+    if (!engine || !image || image->version != GG_RULE_IMAGE_VERSION)
         return -EINVAL;
     memset(engine, 0, sizeof(*engine));
     engine->suppression = calloc(GG_SUPPRESSION_CAPACITY,
@@ -1064,6 +1079,8 @@ int gg_engine_observe(struct gg_engine *engine,
     if (!engine || !engine->image || !event || !callback)
         return -EINVAL;
     invalidate_previous_image(engine, event);
+    if (event->timestamp > engine->sequence_watermark)
+        engine->sequence_watermark = event->timestamp;
     rules = image_rules(engine->image);
     steps = image_steps(engine->image);
     nodes = image_nodes(engine->image);
@@ -1095,6 +1112,10 @@ int gg_engine_observe(struct gg_engine *engine,
         match.metadata_id_size = rule->metadata_id_size;
         match.author = (const uint8_t *)engine->image + rule->author_offset;
         match.author_size = rule->author_size;
+        if (rule->mitre_size) {
+            match.mitre = (const uint8_t *)engine->image + rule->mitre_offset;
+            match.mitre_size = rule->mitre_size;
+        }
         match.severity = (enum gg_severity)rule->severity;
         match.confidence = (enum gg_confidence)rule->confidence;
         match.actions = rule->actions;

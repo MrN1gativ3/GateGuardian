@@ -54,7 +54,15 @@ def main():
     with tempfile.TemporaryDirectory(prefix="gateguardian-unified-") as directory:
         directory = Path(directory)
         with (directory / "events").open("w+") as events, (directory / "stats").open("w+") as stats:
-            monitor = subprocess.Popen([str(ROOT / "agent/loader/loader")],
+            pack, key, public_key = (directory / name for name in ("test.ggp", "key", "public"))
+            tool = ROOT / "agent/rules/ggrpack"
+            subprocess.run([tool, "keygen", key, public_key], check=True)
+            subprocess.run([tool, "sign", ROOT / "rules/default.ggr", pack, key,
+                            "unified-test", "1", "GateGuardian", time.strftime("%Y-%m-%d")],
+                           check=True)
+            monitor = subprocess.Popen([ROOT / "agent/loader/loader",
+                                        "--rule-pack", pack, "--rule-public-key", public_key,
+                                        "--rule-revision-state", directory / "revision"],
                                        cwd=ROOT, stdout=events, stderr=stats)
             try:
                 deadline = time.monotonic() + 10
@@ -125,10 +133,9 @@ def main():
                        and str(target) in line for line in records), "Missing file event"
             assert any(line.startswith("EXEC ") and f"TGID=[{child.pid}]" in line
                        for line in records), "Missing process event"
-            assert any(line.startswith("ALERT RULE=[EXECUTABLE_PERMISSION_CHANGE]") and
-                       "SOURCE=[file]" in line and "OPERATION=[chmod]" in line and
-                       "OUTCOME=[attempt]" in line
-                       for line in records), "Missing executable-permission attempt alert"
+            assert any(line.startswith("CHMOD ATTEMPT ") and
+                       f"TGID=[{os.getpid()}]" in line and str(staged_executable) in line
+                       for line in records), "Missing staged executable chmod telemetry"
             file_exec_alerts = [line for line in records
                                 if line.startswith("ALERT RULE=[FILE_CHANGE_THEN_EXEC]")]
             staged_records = compact_records(records, child.pid, staged_executable)

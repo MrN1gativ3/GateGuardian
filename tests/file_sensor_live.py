@@ -21,9 +21,24 @@ def main():
         raise SystemExit("Run with sudo to load the BPF LSM sensor.")
     with tempfile.TemporaryDirectory(prefix="gateguardian-live-") as tmp:
         base = Path(tmp)
+        source = base / "smoke.ggr"
+        source.write_text(f"""version 1;
+rule FILE_WRITE_SMOKE {{
+    Metadata {{ id "GGR-TEST-0001"; author "GateGuardian"; severity low; confidence high; mitre []; }}
+    Match file {{ operation = "write"; file.path = "{base / 'original'}"; }}
+    Action {{ alert; }}
+}}
+""", encoding="utf-8")
+        tool = ROOT / "agent/rules/ggrpack"
+        key, public_key, pack = (base / name for name in ("private", "public", "smoke.ggp"))
+        subprocess.run([tool, "keygen", key, public_key], check=True)
+        subprocess.run([tool, "sign", source, pack, key, "file-smoke", "1",
+                        "GateGuardian", "2026-12-14"], check=True)
         with (base / "events.log").open("w+") as events, (base / "sensor.log").open("w+") as diagnostics:
             monitor = subprocess.Popen(
-                [str(ROOT / "agent/loader/loader"), "--file-only", "--file-object", str(ROOT / "agent/bpf/file.bpf.o")],
+                [ROOT / "agent/loader/loader", "--file-only", "--file-object", ROOT / "agent/bpf/file.bpf.o",
+                 "--rule-pack", pack, "--rule-public-key", public_key,
+                 "--rule-revision-state", base / "revision"],
                 stdout=events, stderr=diagnostics)
             shutdown_timeout = False
             try:
@@ -102,16 +117,30 @@ def main():
             if monitor.returncode:
                 raise RuntimeError(f"Sensor exited with {monitor.returncode}")
             events.seek(0)
-            records = [line for line in events if f" PID=[{os.getpid()}] " in line and str(base) in line]
+            records = []
+            matched = False
+            for line in events:
+                if f" PID=[{os.getpid()}] " in line and str(base) in line:
+                    records.append(line)
+                if (line.startswith("ALERT ") and "RULE_ID=[GGR-TEST-0001]" in line
+                        and f"TGID=[{os.getpid()}]" in line
+                        and f" FILE=[{base / 'original'}]" in line):
+                    matched = True
+            assert matched, "Signed file.path write rule did not alert"
             seen = {line.split()[0] for line in records}
             missing = EXPECTED - seen
             assert not missing, f"Missing operation events: {sorted(missing)}"
+            for operation in ("READ_CHECK", "WRITE_CHECK"):
+                assert any(
+                    line.startswith(operation + " ") and f"PATH=[{path}]" in line
+                    and "CAPTURE_ERRORS=[0]" in line for line in records
+                ), f"{operation} did not capture the full path"
             assert any(f"PATH=[{long_file}]" in line and "CAPTURE_ERRORS=[0]" in line for line in records), "Long-path capture failed"
             assert any("RENAME_FLAGS=[0x2]" in line for line in records), "Rename exchange flags missing"
             assert any("NEW_UID=[unchanged]" in line for line in records), "Chown unchanged UID missing"
             stats = [line for line in diagnostic_text.splitlines() if line.startswith("File telemetry totals:")]
             assert stats, "Missing loss statistics"
-            print("PASS: all 13 operation types, long paths, rename exchange, and chown sentinel")
+            print("PASS: 13 file operations, full paths, and a signed file write alert")
             print(f"Observed {len(records)} test-process events")
             print(stats[-1])
 

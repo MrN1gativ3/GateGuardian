@@ -8,16 +8,23 @@
 #include <errno.h>
 #include <inttypes.h>
 #include <stdio.h>
+#include <string.h>
 
 int file_event_handler(void *ctx, void *data, size_t len)
 {
     struct file_event_context *context = ctx;
-    if (len != sizeof(struct file_event)) {
+    struct file_event compact;
+    const struct file_event *event = data;
+    if (len < GG_FILE_EVENT_BASE_SIZE || len != gg_file_event_size(event->type)) {
         fprintf(stderr, "Invalid file record size: %zu\n", len);
         return -EINVAL;
     }
-    /* Validate the shared layout before accessing any record fields. */
-    const struct file_event *event = data;
+    /* Expand only the omitted tail. Existing normalization sees the same fields. */
+    if (len == GG_FILE_EVENT_BASE_SIZE) {
+        memcpy(&compact, data, len);
+        memset(compact.new_path, 0, sizeof(compact) - len);
+        event = &compact;
+    }
     struct normalized_event normalized;
     if (normalize_file_event(event, &normalized)) {
         fprintf(stderr, "Invalid file event type: %u\n", event->type);

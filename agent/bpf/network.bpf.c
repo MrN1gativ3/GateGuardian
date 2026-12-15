@@ -33,6 +33,7 @@ struct network_pending {
     __u8 address[16];
     __u8 emit;
     __u8 capture_errors;
+    __u8 socket_resolved;
 };
 
 struct {
@@ -138,15 +139,22 @@ static __always_inline int capture_socket_protocol(__u32 type,
     __u64 key = bpf_get_current_pid_tgid();
     struct network_pending *pending;
     struct sock *sk = NULL;
-    __u16 protocol = 0;
+    __u16 protocol = 0, family = 0;
 
     pending = bpf_map_lookup_elem(&pendingNetworkSyscalls, &key);
     if (!pending || pending->type != type)
         return -1;
     if (!socket || BPF_CORE_READ_INTO(&sk, socket, sk) || !sk ||
+        BPF_CORE_READ_INTO(&family, sk, __sk_common.skc_family) ||
         BPF_CORE_READ_INTO(&protocol, sk, sk_protocol)) {
         pending->capture_errors |= NETWORK_PROTOCOL_ERROR;
         return -1;
+    }
+    pending->socket_resolved = 1;
+    if (type == NETWORK_ACCEPT && family != AF_INET_VALUE &&
+        family != AF_INET6_VALUE && pending->emit) {
+        pending->emit = 0;
+        count_network_stat(NETWORK_STAT_UNSUPPORTED_FAMILY);
     }
     pending->protocol = protocol;
     pending->capture_errors &= ~NETWORK_PROTOCOL_ERROR;
@@ -179,8 +187,9 @@ SEC("lsm/socket_accept")
 int BPF_PROG(network_socket_accept, struct socket *socket,
              struct socket *new_socket, int ret)
 {
-    if (capture_socket_protocol(NETWORK_ACCEPT, new_socket))
-        (void)capture_socket_protocol(NETWORK_ACCEPT, socket);
+    /* At this hook the accepted socket may not have a protocol object yet. */
+    (void)new_socket;
+    (void)capture_socket_protocol(NETWORK_ACCEPT, socket);
     return ret;
 }
 
@@ -194,10 +203,12 @@ static __always_inline int finish_network_syscall(struct trace_event_raw_sys_exi
         bpf_map_delete_elem(&pendingNetworkSyscalls, &key);
         return 0;
     }
-    if (type == NETWORK_ACCEPT && ctx->ret >= 0) {
+    if (pending->emit && type == NETWORK_ACCEPT && ctx->ret >= 0) {
         __u32 length = 0;
-        if (!pending->user_address || !pending->user_length ||
-            bpf_probe_read_user(&length, sizeof(length), (const void *)pending->user_length)) {
+        if (!pending->user_address) {
+            pending->capture_errors |= NETWORK_ADDRESS_NOT_REQUESTED;
+        } else if (!pending->user_length ||
+                   bpf_probe_read_user(&length, sizeof(length), (const void *)pending->user_length)) {
             pending->capture_errors |= NETWORK_ADDRESS_ERROR;
         } else {
             int captured = capture_address(pending, (const void *)pending->user_address, length);
@@ -213,7 +224,8 @@ static __always_inline int finish_network_syscall(struct trace_event_raw_sys_exi
         bpf_map_delete_elem(&pendingNetworkSyscalls, &key);
         return 0;
     }
-    if (!pending->protocol)
+    /* Early syscall failures may legitimately never reach the socket hook. */
+    if (ctx->ret >= 0 && !pending->socket_resolved)
         pending->capture_errors |= NETWORK_PROTOCOL_ERROR;
     struct network_event *event = bpf_ringbuf_reserve(&networkEventsBuffer, sizeof(*event), 0);
     if (!event) {
@@ -244,7 +256,7 @@ static __always_inline int finish_network_syscall(struct trace_event_raw_sys_exi
     if (read_process_start(&event->process_start_ns) ||
         bpf_get_current_comm(event->comm, sizeof(event->comm)))
         event->capture_errors |= NETWORK_METADATA_ERROR;
-    if (event->capture_errors)
+    if (event->capture_errors & ~NETWORK_ADDRESS_NOT_REQUESTED)
         count_network_stat(NETWORK_STAT_CAPTURE_FAILURE);
     bpf_ringbuf_submit(event, 0);
     bpf_map_delete_elem(&pendingNetworkSyscalls, &key);

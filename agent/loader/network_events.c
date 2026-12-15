@@ -54,7 +54,7 @@ int network_event_handler(void *ctx, void *data, size_t len)
     }
     const char *family = "UNKNOWN";
     char address[INET6_ADDRSTRLEN] = "unavailable";
-    if (!(event->capture_errors & NETWORK_ADDRESS_ERROR)) {
+    if (!(event->capture_errors & (NETWORK_ADDRESS_ERROR | NETWORK_ADDRESS_NOT_REQUESTED))) {
         if (event->address_family == AF_INET) {
             family = "IPv4";
             if (!inet_ntop(AF_INET, event->address, address, sizeof(address)))

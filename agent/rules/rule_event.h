@@ -88,6 +88,8 @@ struct gg_rule_match {
     size_t metadata_id_size;
     const uint8_t *author;
     size_t author_size;
+    const uint8_t *mitre;
+    size_t mitre_size;
     enum gg_severity severity;
     enum gg_confidence confidence;
     uint8_t actions;
@@ -122,7 +124,9 @@ struct gg_engine {
     struct gg_sequence_candidate *sequence;
     size_t sequence_capacity;
     uint64_t sequence_watermark;
+    uint64_t sequence_expiry_watermark;
     uint64_t sequence_observation_id;
+    uint64_t sequence_evictions_by_stage[GG_MAX_RULES][GG_MAX_RULE_STEPS];
     struct gg_engine_totals totals;
 };
 

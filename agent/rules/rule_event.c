@@ -529,7 +529,15 @@ int gg_event_from_network(const struct network_event *raw,
                    sizeof(scratch->process_user), raw->uid);
     if (raw->capture_errors & NETWORK_METADATA_ERROR)
         view->values[GG_FIELD_ACTOR].available = false;
-    if (raw->capture_errors & NETWORK_ADDRESS_ERROR)
+    if (!(raw->capture_errors & NETWORK_PROTOCOL_ERROR)) {
+        if (raw->protocol == IPPROTO_TCP)
+            set_string(view, GG_FIELD_NETWORK_PROTOCOL,
+                       (struct gg_string_view){(const uint8_t *)"tcp", 3});
+        else if (raw->protocol == IPPROTO_UDP)
+            set_string(view, GG_FIELD_NETWORK_PROTOCOL,
+                       (struct gg_string_view){(const uint8_t *)"udp", 3});
+    }
+    if (raw->capture_errors & (NETWORK_ADDRESS_ERROR | NETWORK_ADDRESS_NOT_REQUESTED))
         return 0;
     if (raw->address_family == AF_INET) {
         family = "ipv4";
@@ -565,14 +573,6 @@ int gg_event_from_network(const struct network_event *raw,
     set_integer(view, GG_FIELD_NETWORK_PORT, ntohs(raw->port));
     set_boolean(view, GG_FIELD_NETWORK_LOOPBACK, loopback);
     set_boolean(view, GG_FIELD_NETWORK_PRIVATE, private);
-    if (!(raw->capture_errors & NETWORK_PROTOCOL_ERROR)) {
-        if (raw->protocol == IPPROTO_TCP)
-            set_string(view, GG_FIELD_NETWORK_PROTOCOL,
-                       (struct gg_string_view){(const uint8_t *)"tcp", 3});
-        else if (raw->protocol == IPPROTO_UDP)
-            set_string(view, GG_FIELD_NETWORK_PROTOCOL,
-                       (struct gg_string_view){(const uint8_t *)"udp", 3});
-    }
     if (raw->type == NETWORK_CONNECT) {
         set_string(view, GG_FIELD_NETWORK_DESTINATION_IP,
                    (struct gg_string_view){

@@ -135,5 +135,8 @@ int main(void)
     assert(!enrichment_lookup(&rejected_cache, &normalized));
     assert(rejected_cache.proc_attempts == 1 && rejected_cache.proc_loaded == 0 &&
            rejected_cache.proc_rejected == 1);
+    for (int i = 0; i < 100; ++i)
+        assert(!enrichment_lookup(&rejected_cache, &normalized));
+    assert(rejected_cache.proc_attempts == 1);
     return 0;
 }

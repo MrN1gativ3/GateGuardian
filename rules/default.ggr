@@ -6,12 +6,6 @@ rule MEMFD_EXECUTION {
     Action { alert; }
 }
 
-rule PROC_FD_EXECUTION {
-    Metadata { id "GGR-PROC-0002"; author "GateGuardian"; severity high; confidence medium; mitre ["T1620"]; }
-    Match process { process.path = "/proc/*/fd/*"; operation = "exec"; }
-    Action { alert; }
-}
-
 rule TEMP_EXECUTION {
     Metadata { id "GGR-PROC-0003"; author "GateGuardian"; severity high; confidence medium; mitre ["T1204.002"]; }
     Match process { process.path = ["/tmp/*", "/dev/shm/*"]; operation = "exec"; }
@@ -52,12 +46,6 @@ rule SSH_AUTHORIZED_KEYS_CHANGE {
 rule LD_PRELOAD_CHANGE {
     Metadata { id "GGR-FILE-0004"; author "GateGuardian"; severity critical; confidence high; mitre ["T1574.006"]; }
     Match file { file.path = "/etc/ld.so.preload"; operation = ["create", "write", "rename"]; }
-    Action { alert; }
-}
-
-rule EXECUTABLE_PERMISSION_CHANGE {
-    Metadata { id "GGR-FILE-0005"; author "GateGuardian"; severity medium; confidence medium; mitre ["T1222.002"]; }
-    Match file { file.executable = true; operation = "chmod"; }
     Action { alert; }
 }
 

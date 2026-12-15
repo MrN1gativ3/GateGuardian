@@ -8,7 +8,6 @@
 
 struct matches {
     bool systemd;
-    bool executable_permission;
     bool file_exec;
     bool shell_network;
     bool memfd;
@@ -21,7 +20,6 @@ static void collect(const struct gg_rule_match *match, void *opaque)
 #define IS(name) (match->identifier_size == strlen(name) && \
                   !memcmp(match->identifier, name, strlen(name)))
     if (IS("SYSTEMD_PERSISTENCE_CHANGE")) matches->systemd = true;
-    else if (IS("EXECUTABLE_PERMISSION_CHANGE")) matches->executable_permission = true;
     else if (IS("FILE_CHANGE_THEN_EXEC")) matches->file_exec = true;
     else if (IS("SHELL_NETWORK_CONNECTION")) matches->shell_network = true;
     else if (IS("MEMFD_EXECUTION")) matches->memfd = true;
@@ -105,8 +103,13 @@ static void verify_default_behavior(struct gg_rule_image *image)
     strcpy(file.path, "/tmp/chmod-target");
     file.file_name[0] = 0;
     assert(gg_event_from_file(&file, &view, &scratch) == 0);
-    assert(gg_engine_observe(&engine, &view, collect, &matches) >= 1);
-    assert(matches.executable_permission);
+    assert(gg_engine_observe(&engine, &view, collect, &matches) == 0);
+
+    strcpy(process.comm, "systemd-executo");
+    strcpy(process.executable_name, "systemd-executor");
+    strcpy(process.filename, "/proc/self/fd/12");
+    assert(gg_event_from_process(&process, &view, &scratch) == 0);
+    assert(gg_engine_observe(&engine, &view, collect, &matches) == 0);
 
     file.timestamp = 10;
     file.type = FILE_CREATE;
@@ -154,7 +157,7 @@ static void verify_default_behavior(struct gg_rule_image *image)
 
 int main(void)
 {
-    struct gg_rule_image *image = compile_file("rules/default.ggr", 14);
+    struct gg_rule_image *image = compile_file("rules/default.ggr", 12);
     verify_default_behavior(image);
     gg_rule_image_free(image);
     gg_rule_image_free(compile_file("rules/examples/file.ggr", 1));

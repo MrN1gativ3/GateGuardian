@@ -7,7 +7,6 @@
 #include "alerts.h"
 #include "rule_files.h"
 #include "link_health.h"
-#include "../rules/embedded_rules.h"
 #include "../rules/rule_runtime.h"
 #include <bpf/libbpf.h>
 #include <bpf/bpf.h>
@@ -319,6 +318,24 @@ static int report_stats(int fd, uint64_t *values, int cpus)
     return 0;
 }
 
+static void report_correlation_evictions(void)
+{
+    if (!rules.image)
+        return;
+    const struct gg_compiled_rule *compiled =
+        (const void *)((const uint8_t *)rules.image + rules.image->rules_offset);
+    for (size_t i = 0; i < gg_rule_image_rule_count(rules.image); i++) {
+        for (size_t stage = 0; stage < compiled[i].step_count; stage++) {
+            uint64_t evictions = rules.engine.sequence_evictions_by_stage[i][stage];
+            if (evictions)
+                fprintf(stderr, "Correlation eviction: rule=%.*s stage=%zu count=%" PRIu64 "\n",
+                        (int)compiled[i].metadata_id_size,
+                        (const char *)rules.image + compiled[i].metadata_id_offset,
+                        stage + 1, evictions);
+        }
+    }
+}
+
 static int report_file_stats(int fd, uint64_t *values, int cpus)
 {
     uint64_t totals[FILE_STAT_COUNT] = {0};
@@ -482,7 +499,7 @@ static int open_sensor(struct sensor *sensor, const char *path, enum sensor_kind
             return -1;
         }
     }
-    const char *event_maps[] = {"eventsBuffer", "processEventsBuffer", "networkEventsBuffer"};
+    const char *event_maps[] = {"fileEventsV2", "processEventsBuffer", "networkEventsBuffer"};
     const char *stat_maps[] = {"fileStats", "processStats", "networkStats"};
     ring_buffer_sample_fn callbacks[] = {
         file_event_handler, process_event_handler, network_event_handler,
@@ -552,7 +569,7 @@ static const char *default_object(enum sensor_kind kind)
 
 static void usage(const char *program)
 {
-    fprintf(stderr, "Usage: %s [--file-only | --process-only | --network-only] "
+    fprintf(stderr, "Usage: %s [--file-only | --process-only | --network-only | --process-network-only] "
             "[--block-memory-exec] [--alerts-only] [--file-object PATH] [--process-object PATH] "
             "[--network-object PATH] [--rule-pack PATH --rule-public-key PATH "
             "--rule-revision-state PATH]\n", program);
@@ -578,12 +595,14 @@ int main(int argc, char **argv)
             file_context.alerts_only = 1;
             network_context.alerts_only = 1;
         } else if (!strcmp(argv[i], "--file-only") || !strcmp(argv[i], "--process-only") ||
-                   !strcmp(argv[i], "--network-only")) {
+                   !strcmp(argv[i], "--network-only") ||
+                   !strcmp(argv[i], "--process-network-only")) {
+            bool process_network = !strcmp(argv[i], "--process-network-only");
             if (selected_mode)
                 goto invalid_arguments;
             files = !strcmp(argv[i], "--file-only");
-            processes = !strcmp(argv[i], "--process-only");
-            network = !strcmp(argv[i], "--network-only");
+            processes = process_network || !strcmp(argv[i], "--process-only");
+            network = process_network || !strcmp(argv[i], "--network-only");
             selected_mode = true;
         } else if (!strcmp(argv[i], "--file-object") || !strcmp(argv[i], "--process-object") ||
                    !strcmp(argv[i], "--network-object") ||
@@ -634,7 +653,7 @@ int main(int argc, char **argv)
     struct gg_diagnostics rule_diagnostics = {0};
     uint8_t rule_public_key[GG_PUBLIC_KEY_SIZE];
     uint64_t minimum_revision = 0;
-    int rule_result;
+    int rule_result = 0;
     if (rule_pack_path) {
         rule_pack_fd = open(rule_pack_path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
         if (rule_pack_fd < 0 ||
@@ -648,14 +667,9 @@ int main(int argc, char **argv)
             &rule_diagnostics);
         close(rule_pack_fd);
         rule_pack_fd = -1;
-    } else {
-        rule_result = gg_rule_runtime_init(&rules, gg_embedded_rules,
-                                           gg_embedded_rules_size,
-                                           &rule_diagnostics);
     }
     if (rule_result) {
-        fprintf(stderr, "Cannot activate %s rules\n",
-                rule_pack_path ? "signed" : "embedded");
+        fprintf(stderr, "Cannot activate signed rules\n");
         for (size_t i = 0; i < rule_diagnostics.count; i++)
             fprintf(stderr, "rules:%u:%u: %s\n",
                     rule_diagnostics.items[i].location.line,
@@ -663,6 +677,8 @@ int main(int argc, char **argv)
                     rule_diagnostics.items[i].message);
         goto cleanup;
     }
+    if (!files)
+        fprintf(stderr, "GateGuardian file monitor: disabled by configuration\n");
     const struct gg_exec_policy_rule *exec_policies = NULL;
     size_t exec_policy_count = gg_rule_image_exec_policies(
         rules.image, &exec_policies);
@@ -672,7 +688,7 @@ int main(int argc, char **argv)
     }
     fprintf(stderr, "GateGuardian rules: active=%zu source=%s revision=%" PRIu64 "\n",
             gg_rule_image_rule_count(rules.image),
-            rule_pack_path ? rule_pack_path : gg_embedded_rules_name,
+            rule_pack_path ? rule_pack_path : "none",
             rules.revision);
     /* Keep interactive logs immediate; batch writes to files and pipes so
      * high event rates do not force a stdio flush for every record. */
@@ -724,6 +740,11 @@ int main(int argc, char **argv)
             result = 1;
             break;
         }
+        if (fflush(stdout) == EOF) {
+            perror("Flush collector output");
+            result = 1;
+            break;
+        }
         if (clock_gettime(CLOCK_MONOTONIC, &now)) {
             perror("Read monotonic clock");
             result = 1;
@@ -749,6 +770,7 @@ int main(int argc, char **argv)
         result = 1;
     if (network && report_network_stats(network_sensor.stats_fd, values, cpus))
         result = 1;
+    report_correlation_evictions();
     report_enrichment_stats();
 cleanup:
     if (rule_pack_fd >= 0)

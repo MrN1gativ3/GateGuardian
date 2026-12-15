@@ -454,8 +454,27 @@ const struct process_identity *enrichment_lookup(struct enrichment_cache *cache,
     }
     struct process_identity *identity = find_identity(cache, event->tgid,
                                                       event->process_start_ns);
-    if (!identity && cache->proc_enabled)
-        identity = bootstrap_from_proc(cache, event);
+    if (!identity && cache->proc_enabled) {
+        /* Retry transient failures, but avoid repeated syscalls for queued events
+         * from the same dead or inaccessible process. */
+        uint64_t hash = event->process_start_ns ^ (event->process_start_ns >> 32) ^
+                        event->tgid;
+        struct enrichment_proc_retry *retry = &cache->proc_retry[
+            hash % (sizeof(cache->proc_retry) / sizeof(cache->proc_retry[0]))];
+        uint64_t now = monotonic_nanoseconds();
+
+        if (!now || retry->tgid != event->tgid ||
+            retry->process_start_ns != event->process_start_ns ||
+            now >= retry->retry_at_ns) {
+            identity = bootstrap_from_proc(cache, event);
+            if (!identity && now)
+                *retry = (struct enrichment_proc_retry){
+                    .tgid = event->tgid,
+                    .process_start_ns = event->process_start_ns,
+                    .retry_at_ns = now + 1000000000ULL,
+                };
+        }
+    }
     /* Separate ring buffers can deliver an older event after an exec record or
      * proc snapshot. Refuse future identity rather than misattribute it. */
     if (!identity || event->timestamp < identity->identity_since_ns) {

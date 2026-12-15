@@ -61,6 +61,8 @@ void emit_rule_match(const struct gg_rule_match *match, void *context)
            !!(match->actions & GG_ACTION_ALERT),
            !!(match->actions & GG_ACTION_BLOCK),
            event->timestamp);
+    if (match->mitre_size)
+        printf(" MITRE=[%.*s]", (int)match->mitre_size, (const char *)match->mitre);
     if (runtime) {
         size_t index;
         printf(" PACK_REVISION=[%" PRIu64 "] PACK_HASH=[", runtime->revision);

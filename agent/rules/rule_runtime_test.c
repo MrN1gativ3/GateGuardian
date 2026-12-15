@@ -39,7 +39,7 @@ int main(void)
         " severity low; confidence high; mitre []; }"
         " Match process { process.path = \"/tmp/blocked\";"
         " operation = \"exec\"; } Action { alert; } }";
-    struct gg_rule_runtime runtime;
+    struct gg_rule_runtime runtime = {.image_fd = -1};
     struct process_event event = {
         .timestamp = 1, .type = PROCESS_EXEC,
         .tgid = 10, .process_start_ns = 20,
@@ -49,6 +49,9 @@ int main(void)
 
     strcpy(event.comm, "tool");
     strcpy(event.filename, "/tmp/blocked");
+    assert(gg_rule_runtime_observe_process(&runtime, &event, NULL,
+                                           count_match, &matches) == 0);
+    assert(matches == 0);
     assert(gg_rule_runtime_init(&runtime, source, sizeof(source) - 1,
                                 &diagnostics) == 0);
     assert(gg_rule_runtime_observe_process(&runtime, &event, NULL,

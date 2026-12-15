@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=GateGuardian Alerts
+Exec=/usr/local/bin/gateguardian-alerts
+Icon=security-high
+Terminal=false
+Categories=System;Monitor;

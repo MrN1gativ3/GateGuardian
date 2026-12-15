@@ -19,11 +19,20 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+from collections import deque
 from pathlib import Path
 from typing import NamedTuple
 
 
 ALERT_PREFIXES = ("ALERT ", "RULE_MATCH ")
+HUNT_OPERATIONS = {
+    "EXEC", "CREATE", "WRITE_CHECK", "DELETE", "RENAME", "CHMOD",
+    "CONNECT", "ACCEPT", "BIND",
+}
+HUNT_LIMIT_PER_OPERATION = 2
+HUNT_STORAGE_PATH = re.compile(
+    r" (?:PATH|NEW_PATH)=\[/var/lib/gateguardian/(?:agent|server)(?:/|\])"
+)
 MONOTONIC_NS = re.compile(r"\bMONOTONIC_NS=\[(\d+)\]")
 STAT_VALUE = re.compile(r"\b([a-z_]+)=(\d+)")
 STAT_PREFIXES = {
@@ -40,6 +49,7 @@ LOSS_METRICS = {
     "network": {"buffer_full", "capture_failures", "tracking_failures",
                 "unmatched_exits"},
     "detection": {"evaluation_errors", "sequence_evicted", "search_limited"},
+    "hunt": {"rate_limited"},
 }
 
 
@@ -55,6 +65,22 @@ def add_clock_context(line: str, boot: str) -> str:
     wall_ms = (wall + int(match.group(1)) - anchor) // 1_000_000
     return (f"{line} WALL_MS=[{wall_ms}] BOOT_ID=[{boot}] "
             f"CLOCK_UNCERTAINTY_NS=[{after - before}]")
+
+
+def hunt_telemetry_candidate(line: str) -> bool:
+    # Shipping SQLite writes would create more SQLite writes at both ends.
+    return (line.partition(" ")[0] in HUNT_OPERATIONS and
+            HUNT_STORAGE_PATH.search(line) is None)
+
+
+def publish_local_alert(path: Path, summary: deque[str], line: str) -> None:
+    fields = dict(re.findall(r" (RULE_ID|SEVERITY)=\[([A-Za-z0-9_.-]{1,80})\]", line))
+    summary.appendleft(time.strftime("%Y-%m-%d %H:%M:%S") +
+                       f"  {fields.get('SEVERITY', 'unknown')}  {fields.get('RULE_ID', 'rule match')}")
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text("\n".join(summary) + "\n", encoding="utf-8")
+    temporary.chmod(0o644)
+    temporary.replace(path)
 
 
 def required(name: str) -> str:
@@ -86,13 +112,20 @@ def agent_ssl_context(env: dict[str, str] = os.environ) -> ssl.SSLContext | None
 
 def loader_command() -> list[str]:
     command = [os.environ.get("GG_LOADER", "/opt/gateguardian/agent/loader")]
-    if os.environ.get("GG_RAW_EVENTS", "0") != "1":
+    sensors = os.environ.get("GG_SENSORS", "all").strip()
+    if sensors == "process-network":
+        command.append("--process-network-only")
+    elif sensors != "all":
+        raise ValueError("GG_SENSORS must be all or process-network")
+    if os.environ.get("GG_RAW_EVENTS", "0") != "1" and os.environ.get("GG_HUNT_TELEMETRY") != "1":
         command.append("--alerts-only")
     for option, variable, default in [
         ("--file-object", "GG_FILE_OBJECT", "/opt/gateguardian/agent/file.bpf.o"),
         ("--process-object", "GG_PROCESS_OBJECT", "/opt/gateguardian/agent/process.bpf.o"),
         ("--network-object", "GG_NETWORK_OBJECT", "/opt/gateguardian/agent/network.bpf.o"),
     ]:
+        if option == "--file-object" and sensors == "process-network":
+            continue
         command.extend([option, os.environ.get(variable, default)])
     if os.environ.get("GG_BLOCK_MEMORY_EXEC", "0") == "1":
         command.append("--block-memory-exec")
@@ -274,9 +307,12 @@ class AlertOutbox:
             ).fetchall()
             return [QueuedRecord(*row) for row in rows]
 
-    def ack_through(self, sequence: int) -> None:
+    def acknowledge_batch(self, records: list[QueuedRecord]) -> None:
         with self.lock, self.db:
-            self.db.execute("DELETE FROM alerts WHERE sequence <= ?", (sequence,))
+            self.db.executemany(
+                "DELETE FROM alerts WHERE event_id = ?",
+                ((record.event_id,) for record in records),
+            )
 
     def count(self) -> int:
         with self.lock:
@@ -316,6 +352,7 @@ class Reporter:
         self.loader = loader
         self.outbox = AlertOutbox(outbox_path, outbox_max)
         self.integrity = integrity
+        self.file_enabled = os.environ.get("GG_SENSORS", "all").strip() != "process-network"
         self.ssl_context = ssl_context
         self.stop = threading.Event()
         self.started = time.monotonic()
@@ -434,10 +471,10 @@ class Reporter:
             "status": "applied", "error": "",
         }
 
-    def enqueue(self, line: str) -> None:
+    def enqueue(self, line: str, record_class: str = "alert") -> None:
         try:
             evicted, _ = self.outbox.append(
-                [add_clock_context(line, self.boot)], self.boot
+                [add_clock_context(line, self.boot)], self.boot, record_class
             )
             with self.lock:
                 if evicted:
@@ -486,10 +523,12 @@ class Reporter:
                     "drops": loss,
                     "metrics": metrics.copy(),
                 })
-        if not components:
-            components = [{"name": name, "status": "starting", "drops": 0,
-                           "metrics": {}}
-                          for name in ("file", "network", "process")]
+        reported = {item["name"] for item in components}
+        for name in ("file", "network", "process"):
+            if name not in reported:
+                disabled = name == "file" and not self.file_enabled
+                components.append({"name": name, "status": "disabled" if disabled else "starting",
+                                   "drops": 0, "metrics": {}})
         components.append({
             "name": "outbox",
             "status": "degraded" if dropped_alerts else "ok",
@@ -552,10 +591,10 @@ class Reporter:
             if pending:
                 try:
                     batch_id = hashlib.sha256(
-                        "|".join(record.event_id for record in pending).encode()
+                        ("v2|" + "|".join(record.event_id for record in pending)).encode()
                     ).hexdigest()
                     payload = {
-                        "schema_version": 1,
+                        "schema_version": 2,
                         "batch_id": batch_id,
                         "host_id": self.host_id, "hostname": self.hostname,
                         "boot_id": pending[0].boot_id or self.boot,
@@ -569,10 +608,10 @@ class Reporter:
                         } for record in pending],
                     }
                     result = self.post("/api/v1/ingest/batches", payload)
-                    acknowledged = int(result.get("acknowledged_sequence", 0))
-                    if not pending[0].sequence <= acknowledged <= pending[-1].sequence:
+                    acknowledged = result.get("acknowledged_sequence")
+                    if type(acknowledged) is not int or acknowledged != pending[-1].sequence:
                         raise RuntimeError("server returned invalid acknowledgement")
-                    self.outbox.ack_through(acknowledged)
+                    self.outbox.acknowledge_batch(pending)
                 except Exception as error:
                     with self.lock:
                         self.last_error = f"server: {error}"[:1024]
@@ -599,7 +638,7 @@ def main() -> int:
         return 2
 
     process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                               text=True, bufsize=1)
+                               bufsize=0)
     reporter = Reporter(server, token, host_id, socket.gethostname(), boot_id(), process,
                         outbox_path, outbox_max,
                         IntegrityMonitor(integrity_targets(command)), ssl_context)
@@ -617,22 +656,52 @@ def main() -> int:
     assert process.stdout and process.stderr
     selector.register(process.stdout, selectors.EVENT_READ, "stdout")
     selector.register(process.stderr, selectors.EVENT_READ, "stderr")
+    hunt_enabled = os.environ.get("GG_HUNT_TELEMETRY") == "1"
+    runner_tgid = f" TGID=[{os.getpid()}]"
+    hunt_second = 0
+    hunt_counts: dict[str, int] = {}
+    local_path = os.environ.get("GG_LOCAL_ALERTS")
+    local_alerts: deque[str] = deque(maxlen=20)
+    buffers = {"stdout": b"", "stderr": b""}
     while selector.get_map():
         for key, _ in selector.select(timeout=1):
-            line = key.fileobj.readline()
-            if not line:
+            chunk = os.read(key.fd, 65536)
+            lines = (buffers[key.data] + chunk).split(b"\n")
+            buffers[key.data] = lines.pop()
+            if not chunk:
                 selector.unregister(key.fileobj)
-                continue
-            line = line.rstrip("\n")
-            if key.data == "stdout":
-                reporter.output_records += 1
-                if line.startswith(ALERT_PREFIXES):
-                    reporter.enqueue(line)
-            else:
-                print(line, file=sys.stderr, flush=True)
-                reporter.observe_diagnostic(line)
-        if process.poll() is not None and not selector.get_map():
-            break
+                if buffers[key.data]:
+                    lines.append(buffers[key.data])
+            for raw_line in lines:
+                line = raw_line.decode("utf-8", errors="replace")
+                if key.data == "stdout":
+                    reporter.output_records += 1
+                    if line.startswith(ALERT_PREFIXES):
+                        reporter.enqueue(line)
+                        if local_path:
+                            try:
+                                publish_local_alert(Path(local_path), local_alerts, line)
+                            except OSError as error:
+                                print(f"Cannot write local alert summary: {error}", file=sys.stderr)
+                                local_path = None
+                    elif (hunt_enabled and runner_tgid not in line and
+                          hunt_telemetry_candidate(line)):
+                        second = int(time.monotonic())
+                        if second != hunt_second:
+                            hunt_second = second
+                            hunt_counts.clear()
+                        operation = line.partition(" ")[0]
+                        count = hunt_counts.get(operation, 0)
+                        if count < HUNT_LIMIT_PER_OPERATION:
+                            reporter.enqueue(line, "event")
+                            hunt_counts[operation] = count + 1
+                        else:
+                            with reporter.lock:
+                                metrics = reporter.component_metrics.setdefault("hunt", {})
+                                metrics["rate_limited"] = metrics.get("rate_limited", 0) + 1
+                else:
+                    print(line, file=sys.stderr, flush=True)
+                    reporter.observe_diagnostic(line)
     result = process.wait()
     if result:
         reporter.observe_collector_exit(result)

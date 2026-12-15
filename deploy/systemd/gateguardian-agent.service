@@ -1,13 +1,15 @@
 [Unit]
 Description=GateGuardian Linux EDR agent
 After=network.target gateguardian-server.service
-Wants=gateguardian-server.service
 
 [Service]
 Type=simple
 User=root
 Group=root
 WorkingDirectory=/opt/gateguardian/current
+RuntimeDirectory=gateguardian
+RuntimeDirectoryMode=0755
+Environment=GG_LOCAL_ALERTS=/run/gateguardian/alerts.txt
 EnvironmentFile=/etc/gateguardian/agent.env
 Environment=GG_CONFIG_PATH=/etc/gateguardian/agent.env
 ExecStart=/usr/bin/python3 /opt/gateguardian/current/agent/runner.py

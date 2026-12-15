@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+
+if [ ! -r /run/gateguardian/alerts.txt ]; then
+  exec zenity --info --title="GateGuardian Alerts" --text="No local alerts available."
+fi
+exec zenity --text-info --title="GateGuardian Alerts" --width=520 --height=380 \
+  --filename=/run/gateguardian/alerts.txt

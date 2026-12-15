@@ -11,6 +11,7 @@ import tempfile
 import sqlite3
 from types import SimpleNamespace
 import os
+from collections import deque
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -21,6 +22,46 @@ def main() -> None:
     assert spec and spec.loader
     runner = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(runner)
+
+    from unittest.mock import patch
+    with patch.dict(os.environ, {"GG_SENSORS": "process-network"}, clear=True):
+        command = runner.loader_command()
+        assert "--process-network-only" in command
+        assert "--file-object" not in command
+        assert "--process-object" in command and "--network-object" in command
+    with patch.dict(os.environ, {"GG_SENSORS": "all"}, clear=True):
+        assert "--file-object" in runner.loader_command()
+        assert "--alerts-only" in runner.loader_command()
+    with patch.dict(os.environ, {"GG_HUNT_TELEMETRY": "1"}, clear=True):
+        assert "--alerts-only" not in runner.loader_command()
+    assert not runner.hunt_telemetry_candidate(
+        "WRITE_CHECK ATTEMPT PATH=[/var/lib/gateguardian/server/gateguardian.db-wal]"
+    )
+    assert not runner.hunt_telemetry_candidate(
+        "RENAME ATTEMPT PATH=[/var/tmp/file] NEW_PATH=[/var/lib/gateguardian/agent]"
+    )
+    assert runner.hunt_telemetry_candidate(
+        "WRITE_CHECK ATTEMPT PATH=[/var/tmp/gateguardian-hunt-demo.txt]"
+    )
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "alerts.txt"
+        recent = deque(maxlen=20)
+        for index in range(21):
+            runner.publish_local_alert(
+                path, recent, f"ALERT RULE_ID=[GGR-{index:02d}] SEVERITY=[high] FILE=[/private/path]"
+            )
+        lines = path.read_text().splitlines()
+        assert len(lines) == 20
+        assert lines[0].endswith("high  GGR-20")
+        assert lines[-1].endswith("high  GGR-01")
+        assert "/private/path" not in path.read_text()
+    with patch.dict(os.environ, {"GG_SENSORS": "typo"}, clear=True):
+        try:
+            runner.loader_command()
+        except ValueError as error:
+            assert "GG_SENSORS" in str(error)
+        else:
+            raise AssertionError("unknown sensor selection accepted")
 
     assert runner.agent_ssl_context({}) is None
     try:
@@ -78,7 +119,8 @@ def main() -> None:
         assert [record.sequence for record in after] == [2, 3, 4]
         assert after[-1].event_id == later_ids[0]
         assert [record.record_class for record in after] == ["event", "alert", "alert"]
-        outbox.ack_through(after[-1].sequence)
+        outbox.acknowledge_batch([after[0], after[-1]])
+        assert [record.line for record in outbox.batch(10)] == ["important"]
         outbox.close()
 
         legacy_path = Path(directory) / "legacy.db"
@@ -182,7 +224,7 @@ def main() -> None:
     assert components["detection"]["drops"] == 3
     assert components["detection"]["metrics"]["unavailable"] == 100
     assert components["outbox"]["queued"] == 1
-    reporter.outbox.ack_through(reporter.outbox.batch(1)[0].sequence)
+    reporter.outbox.acknowledge_batch(reporter.outbox.batch(1))
     reporter.outbox.append([
         "ALERT RULE=[OLD] RULE_ID=[GGR-OLD-1] SEVERITY=[high] "
         "MONOTONIC_NS=[122] SOURCE=[process] OPERATION=[exec]"
@@ -227,7 +269,7 @@ def main() -> None:
     assert alerts[0]["host_id"] == "runner-test-host"
     assert alerts[0]["boot_id"] == "boot-old"
     assert alerts[1]["boot_id"] == "test-boot"
-    assert alerts[1]["schema_version"] == 1
+    assert alerts[1]["schema_version"] == 2
     assert alerts[1]["batch_id"]
     assert alerts[1]["first_sequence"] == alerts[1]["last_sequence"]
     assert alerts[1]["records"][0]["record_class"] == "alert"

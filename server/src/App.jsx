@@ -7,12 +7,16 @@ import Alerts from "./pages/Alerts.jsx";
 import AlertDetail from "./pages/AlertDetail.jsx";
 import Agents from "./pages/Agents.jsx";
 import AgentDetail from "./pages/AgentDetail.jsx";
+import Rules from "./pages/Rules.jsx";
+import Hunt from "./pages/Hunt.jsx";
 import Admin from "./pages/Admin.jsx";
 
 const NAV = [
   { to: "/", label: "Overview", icon: GridIcon, end: true },
   { to: "/alerts", label: "Alerts", icon: BellIcon },
   { to: "/agents", label: "Agents", icon: ServerIcon },
+  { to: "/hunt", label: "Hunt", icon: HuntIcon, admin: true },
+  { to: "/rules", label: "Rules", icon: ShieldIcon, admin: true },
 ];
 
 function RequireAuth({ children, role }) {
@@ -60,7 +64,7 @@ export default function App() {
         </div>
 
         <nav className="flex-1 space-y-1 px-2 py-3">
-          {NAV.map(({ to, label, icon: Icon, end }) => (
+          {NAV.filter((item) => !item.admin || hasRole(user, "admin")).map(({ to, label, icon: Icon, end }) => (
             <NavLink
               key={to}
               to={to}
@@ -158,6 +162,14 @@ export default function App() {
             }
           />
           <Route
+            path="/hunt"
+            element={<RequireAuth role="admin"><Hunt /></RequireAuth>}
+          />
+          <Route
+            path="/rules"
+            element={<RequireAuth role="admin"><Rules /></RequireAuth>}
+          />
+          <Route
             path="/admin"
             element={
               <RequireAuth role="admin">
@@ -202,6 +214,15 @@ function ShieldIcon(props) {
   return (
     <svg viewBox="0 0 16 16" fill="currentColor" {...props}>
       <path d="M8 1L2.5 3v4c0 3.3 2.3 6.3 5.5 7 3.2-.7 5.5-3.7 5.5-7V3L8 1z" />
+    </svg>
+  );
+}
+
+function HuntIcon(props) {
+  return (
+    <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" {...props}>
+      <circle cx="7" cy="7" r="4.5" />
+      <path d="m10.5 10.5 3.5 3.5" />
     </svg>
   );
 }

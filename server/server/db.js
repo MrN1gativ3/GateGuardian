@@ -154,12 +154,20 @@ CREATE TABLE IF NOT EXISTS agent_events (
   UNIQUE(agent_id, boot_id, sequence)
 );
 CREATE INDEX IF NOT EXISTS idx_agent_events_time ON agent_events(agent_id, received_at);
+CREATE INDEX IF NOT EXISTS idx_agent_events_class ON agent_events(record_class, id);
 
 CREATE TABLE IF NOT EXISTS agent_acknowledgements (
   agent_id             INTEGER NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
   boot_id              TEXT NOT NULL,
   acknowledged_sequence INTEGER NOT NULL,
   PRIMARY KEY(agent_id, boot_id)
+);
+
+CREATE TABLE IF NOT EXISTS custom_rules (
+  id INTEGER PRIMARY KEY,
+  name TEXT NOT NULL UNIQUE,
+  source TEXT NOT NULL,
+  enabled INTEGER NOT NULL DEFAULT 0 CHECK (enabled IN (0, 1))
 );
 
 CREATE TABLE IF NOT EXISTS agent_state (

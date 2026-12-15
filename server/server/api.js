@@ -7,6 +7,10 @@ import { createHash, randomBytes } from "node:crypto";
 const SEVERITIES = ["critical", "high", "medium", "low", "info"];
 const STATUSES = ["open", "acknowledged", "closed"];
 const CLASSIFICATIONS = ["pending", "true_positive", "false_positive", "benign"];
+const HUNT_FIELDS = new Set([
+  "FILE", "PATH", "NEW_PATH", "NAME", "NEW_NAME", "PROCESS_EXE", "ADDRESS", "PORT", "COMM", "EXE_NAME",
+  "TGID", "PROCESS_START_NS", "OUTCOME",
+]);
 
 // How long since the last heartbeat before an agent counts as offline.
 const AGENT_OFFLINE_MS = 90 * 1000;
@@ -39,6 +43,53 @@ export function registerApiRoutes(app, db) {
     }
     return true;
   };
+
+  app.get("/api/hunt", async (req, reply) => {
+    if (!authed(req, reply) || !role(req, reply, "admin")) return;
+    const query = typeof req.query.q === "string" ? req.query.q.trim() : "";
+    if (!query || query.length > 200) {
+      return reply.code(400).send({ error: "Enter an indicator of 1–200 characters" });
+    }
+    const events = db.prepare(
+      `SELECT recent.id, recent.host_id, recent.boot_id, recent.received_at,
+              recent.payload, agents.hostname
+         FROM (SELECT id, agent_id, host_id, boot_id, received_at, payload
+                 FROM agent_events WHERE record_class = 'event'
+                 ORDER BY id DESC LIMIT 5000) AS recent
+         JOIN agents ON agents.id = recent.agent_id
+        ORDER BY recent.id DESC`
+    ).all().map((row) => {
+      const fields = Object.fromEntries(Array.from(
+        row.payload.matchAll(/ ([A-Z0-9_]+)=\[([^\]]*)\]/g)
+      ).filter(([, key]) => HUNT_FIELDS.has(key)).map(([, key, value]) => [
+        key, value.replace(/\\x([0-9a-f]{2})/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16))),
+      ]));
+      const { payload, ...event } = row;
+      return { ...event, operation: payload.split(" ", 1)[0], fields };
+    });
+    const indicator = query.toLowerCase();
+    const hits = events.filter(({ fields }) => [
+      fields.FILE, fields.PATH, fields.NEW_PATH, fields.NAME, fields.NEW_NAME,
+      fields.PROCESS_EXE, fields.ADDRESS,
+      fields.COMM, fields.EXE_NAME,
+    ].some((value) => value?.toLowerCase().includes(indicator)));
+    const processKey = ({ host_id, boot_id, fields }) => {
+      if (!/^[1-9]\d*$/.test(fields.TGID) || !/^[1-9]\d*$/.test(fields.PROCESS_START_NS)) return "";
+      return JSON.stringify([host_id, boot_id, fields.TGID, fields.PROCESS_START_NS]);
+    };
+    const groups = new Map();
+    for (const hit of hits.slice(0, 30)) {
+      const key = processKey(hit);
+      const groupKey = key || hit.id;
+      if (groups.has(groupKey)) continue;
+      groups.set(groupKey, {
+        hit,
+        related: key ? events.filter((event) => event.id !== hit.id &&
+          processKey(event) === key).slice(0, 20) : [],
+      });
+    }
+    return { groups: [...groups.values()], matches: hits.length, scanned: events.length };
+  });
 
   // --- overview stats -------------------------------------------------------
 

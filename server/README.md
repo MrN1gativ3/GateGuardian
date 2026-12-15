@@ -37,3 +37,22 @@ Run checks with:
 npm test
 npm run build
 ```
+
+
+## Custom rules
+
+Administrators can create and edit GGR in **Rules**, import one or more
+`.ggr` files, or select a folder of `.ggr` files. Each file is one library
+entry and may contain multiple rules. The validator checks both each file and
+the combined library, including duplicate rule IDs. Invalid bulk imports save
+no files. New entries start disabled.
+
+**Export enabled** downloads a single GGR source containing the enabled
+entries. Enabling a file changes the export selection. To run an exported
+source on agents, follow the [signed rule pack guide](../docs/rule-packs.md).
+A deployed signed pack supplies the agent's full GGR rule set. Include all
+rules you want active in the source you sign.
+
+For source checkouts, run `make agent/rules/ggrcheck` before using this page or
+running the server tests. Installed builds locate the bundled validator
+automatically. Set `GG_GGRCHECK` to an absolute compiler path for custom layouts.

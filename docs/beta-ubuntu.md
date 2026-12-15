@@ -92,8 +92,9 @@ detection, and enrichment counters. Matched alerts are written to the outbox
 before collection continues, so an abrupt agent stop does not leave them only
 in memory.
 
-The beta uses embedded default rules unless all three signed-pack settings in
-`agent.env` are enabled. After changing configuration, run:
+Configure all three signed-pack settings in `agent.env` to activate a policy.
+Without a pack the agent collects telemetry with zero active GGR rules. After
+changing configuration, restart the agent:
 
 ```sh
 sudo systemctl restart gateguardian-agent

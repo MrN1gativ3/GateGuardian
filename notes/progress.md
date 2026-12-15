@@ -760,3 +760,80 @@ high-confidence file detection rules.
   by two clean runner starts against the same durable alert outbox.
 - Verified health and alert delivery recover after failure, repeated shutdown
   leaves the outbox empty, and loader failures remain visible through exit codes.
+
+## 2026-12-15 — Correlation and fleet work
+
+- Added a file identity join so ordered file stages can match the same file
+  across different writers. Added coverage for all nine ordered file, process,
+  and network pairs, including a file-stage process command-line predicate and
+  rejection of an unrelated event. The existing three-sensor chain remains.
+- The stress harness now requires known alerts from all three sensors while
+  measuring loss. The local probe pack compiled and verified. The earlier
+  Fedora live network and signed file-write checks passed, but the mixed load
+  run still dropped events. The collector optimizations need a fresh live run.
+- Confirmed the dashboard rule library, signed pack tools, durable alert
+  delivery, and certificate enrollment are in the checkout. Automatic rule
+  signing and targeted activation, draft evaluation, AI authoring, and
+  multi-agent Fedora lab setup remain open.
+
+## 2026-12-15 — Fedora desktop load baseline
+
+- Ran a 30.3-second mixed workload on the installed Fedora 45 service with
+  four workers per sensor (23,745 file transactions, 55,443 executions,
+  16,890 loopback connections). The agent remained running.
+- During the measurement, counters increased by 657,501 file ring drops,
+  843,077 process ring drops, 15,808 network ring drops, and 76,653 correlation
+  evictions. Capture failures and unmatched exits did not increase.
+- The installed service averaged 99.9% of one CPU core. Peak sampled systemd
+  service memory was 60.2 MiB. The checkout configures 44 MiB of ring capacity
+  separately (32 file, 8 process, 4 network). Do not treat the service sample as
+  a complete accounting of kernel BPF memory.
+- Built and passed the current checkout's rule tests. Its loader differs from
+  the installed build. Root authentication blocked the matched probe load test
+  for the rebuilt sensors. Zero drops and dashboard alert receipt are open.
+
+## 2026-12-15 — Rebuilt collector on Fedora desktop
+
+- The 30-second, four-worker run processed 21,779 file transactions, 50,237
+  executions, and 16,341 loopback connections. All three sensor rings reported
+  zero drops and zero capture failures. The missing-probe check reported no
+  failures. Dashboard delivery was not tested by this harness.
+- The strict run failed on 3 unmatched network exits and 97,793 correlation
+  evictions. Collector CPU was 73.7% of one core and peak sampled RSS was
+  96.8 MiB, excluding BPF maps. These measure the standalone loader, so do not
+  directly compare RSS with the earlier systemd service memory sample.
+- Fixed the load report to show fractional output rates and omit the misleading
+  CPU-per-record ratio in alert-only mode. Next measure correlation pressure by
+  rule and separate network attach/shutdown losses from steady-state losses.
+
+## 2026-12-15 — Per-rule correlation pressure on Fedora
+
+- The second 30-second, four-worker run again reported zero ring drops and
+  zero capture failures, with all three probe alerts present. Loader CPU was
+  71.2% of one core and peak sampled RSS was 96.8 MiB, excluding BPF maps.
+- The strict check still failed on three unmatched network exits and 89,991
+  correlation evictions: 59,152 for GGR-CORR-0001, 15,420 for GGR-CORR-0002,
+  and 15,419 for GGR-CORR-0003. Split the diagnostic by stage and emit it once
+  at shutdown. The equal totals for the two network-ending rules are
+  consistent with pressure from their shared connect stage, but the run did
+  not yet distinguish the stages.
+
+## 2026-12-15 — Explicit rule deployment
+
+- Removed automatic rule loading from the agent build. Sensors still collect
+  without a pack, and GGR alerts require an explicitly deployed signed policy.
+- Removed generic executable chmod and proc-fd execution alerts from the
+  reference bundle after routine linker and systemd activity triggered them.
+- Deployed on Fedora 45. Both services were active with zero restarts, all
+  three sensors loaded, and startup reported `active=0 source=none revision=0`.
+- Mixed-load tests can include a chosen ruleset alongside their alert probes.
+  The post-deployment mixed-load run is pending.
+
+## 2026-12-16 — Fleet Hunt proof of concept
+
+- Added opt-in fleet telemetry and an admin-only Hunt view for path, process,
+  and IP searches. Related events are scoped to the same process and boot.
+- Added an agent-only Fedora installer, a local alert summary launcher, and
+  a two-machine quickstart. Live deployment is pending.
+- Fedora bundle build and automated tests passed, including admin access
+  control and same-process links across synthetic records from two hosts.

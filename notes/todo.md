@@ -21,7 +21,7 @@ Updated: 2026-10-10
   images in read-only, write/grow/shrink sealed memory.
 - [x] Replace the old hardcoded detector with compiled default GGR rules and add
   standalone plus cross-sensor example rule files.
-- [x] Add `rules/custom/` for private rules selected and embedded at build time.
+- [x] Add `rules/custom/` for private GGR sources deployed through signed packs.
 - [x] Capture TCP/UDP protocol from the resolved kernel socket so
   `network.protocol` predicates are operational without guessing from ports.
 - [x] Compile standalone process-exec `block` rules into bounded kernel policy
@@ -435,3 +435,39 @@ detection value and operator need instead of adding every feature at once.
   pressure, rule failures, response failures, and update problems.
 - [ ] Provide measured low-memory, desktop, server, and high-throughput resource
   profiles without silently disabling core sensors or detection.
+
+## 2026-12-15 — Correlation, rule rollout, and Fedora fleet
+
+- [x] Exercise all nine ordered file, process, and network stage pairs, including
+  file predicates on the actor's command line. Relate file stages on stable file
+  identity across different actors.
+- [x] Exercise an ordered file, process, and network chain and verify that an
+  unrelated event or missing stage cannot complete it.
+- [ ] Verify the pair matrix and three-sensor chains on live Fedora telemetry.
+  File birth identity can be absent on a creation attempt. Verify which real
+  events supply each private join key before claiming live coverage.
+- [ ] Rerun the 30-second, four-worker test. Require a known alert per sensor,
+  zero measured losses, and dashboard receipt. Show capture, delivery, and
+  loss counters separately. Tune based on measured bottlenecks.
+- [ ] Add a local, alert-only draft runner. Report matches and unavailable
+  fields without changing live policy or enabling any block action.
+- [ ] Add optional AI-assisted GGR drafting. Use the existing compiler and
+  draft runner. Give the assistant no signing key, admin session, or publish
+  access. Keep draft test data local unless the administrator opts to share it.
+- [ ] Wire the admin's Enable and Deploy actions to validate and sign the
+  selected GGR policy, then publish a revision for selected
+  agents or groups. Keep the key server-side and preserve the active policy
+  on verification or activation failure. Show pending, active, or failed per
+  agent from actual acknowledgements. AI drafts stay in test mode until the
+  admin chooses Deploy.
+- [ ] Use the Fedora dashboard as the fleet server. Enroll two VMs through
+  a private lab network with separate machine identities and one-use tokens.
+  Verify both appear independently and that a deployment to one leaves the
+  other's active revision unchanged.
+- [ ] Test container targets separately. Establish what the host sensor can
+  attribute to each container and what requires a VM for an independent
+  kernel and sensor test.
+- [x] Add an admin-only Hunt proof of concept for recent endpoint events and
+  same-process links, an agent-only Fedora installer, and a local alert viewer.
+- [ ] Verify Hunt and the local viewer across two live Fedora endpoints. Add
+  retention and verified executable hashes before expanding telemetry use.

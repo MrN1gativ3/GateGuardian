@@ -120,8 +120,11 @@ cp -a "$ROOT/server/server" "$ROOT/server/dist" "$ROOT/server/package.json" \
 install -m 0644 "$ROOT/VERSION" "$ROOT/LICENSE" "$ROOT/README.md" "$STAGE/"
 install -m 0644 "$ROOT/docs/rule-language.md" "$ROOT/docs/rule-packs.md" \
   "$STAGE/docs/"
+install -m 0644 "$ROOT/docs/fleet-quickstart.md" "$STAGE/docs/"
 cp -a "$ROOT/deploy/config" "$ROOT/deploy/systemd" "$STAGE/deploy/"
 install -m 0755 "$ROOT/deploy/gateguardianctl" "$STAGE/deploy/"
+install -m 0755 "$ROOT/deploy/install-endpoint.sh" "$ROOT/deploy/gateguardian-alerts" "$STAGE/deploy/"
+install -m 0644 "$ROOT/deploy/gateguardian-alerts.desktop" "$STAGE/deploy/"
 # Ship the installers so the extracted bundle is self-installing:
 #   tar -xzf gateguardian-$VERSION.tar.gz && sudo ./gateguardian-$VERSION/deploy/install-fedora.sh
 install -m 0755 "$ROOT/deploy/install-fedora.sh" "$ROOT/deploy/uninstall-fedora.sh" \

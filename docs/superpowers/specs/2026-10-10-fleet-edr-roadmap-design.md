@@ -188,3 +188,13 @@ Load tests must exercise 1,000 connected agents with realistic batch and heartbe
 ## Acceptance criteria
 
 The roadmap is complete when an administrator can securely enroll and manage 1,000 agents; publish and verify signed GGR policy; receive deduplicated events and alerts through outages; investigate auditable incidents; issue recoverable signed response actions; deploy staged signed updates with rollback; and operate supported Fedora and Ubuntu agents with documented backup, restore, retention, and health procedures.
+
+
+## Batch delivery compatibility
+
+Version 2 batches use the durable outbox sequence. It increases across boots
+and can skip values when the bounded queue evicts records. A batch contains
+records from one boot, in increasing order. The acknowledgement identifies
+the last record in that batch and covers only the submitted records. Older
+version 1 agents keep their original contiguous-batch behavior. Upgrade the
+server before upgrading agents.

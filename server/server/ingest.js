@@ -136,7 +136,9 @@ function prepareAlertInsert(db) {
 }
 
 function validateBatch(body) {
-  if (body.schema_version !== 1) return "unsupported schema_version";
+  if (body.schema_version !== 1 && body.schema_version !== 2) {
+    return "unsupported schema_version";
+  }
   if (!HOST_ID.test(String(body.batch_id || ""))) return "invalid batch_id";
   if (!HOST_ID.test(String(body.host_id || ""))) return "invalid host_id";
   if (!HOST_ID.test(String(body.boot_id || ""))) return "invalid boot_id";
@@ -146,14 +148,16 @@ function validateBatch(body) {
   const first = body.first_sequence;
   const last = body.last_sequence;
   if (!Number.isSafeInteger(first) || first < 1 || !Number.isSafeInteger(last) ||
-      last !== first + body.records.length - 1) {
+      body.records[0]?.sequence !== first || body.records.at(-1)?.sequence !== last) {
     return "invalid sequence range";
   }
   for (let index = 0; index < body.records.length; index++) {
     const record = body.records[index];
     if (!record || typeof record !== "object" ||
         !HOST_ID.test(String(record.event_id || "")) ||
-        record.sequence !== first + index ||
+        !Number.isSafeInteger(record.sequence) ||
+        (index > 0 && record.sequence <= body.records[index - 1].sequence) ||
+        (body.schema_version === 1 && record.sequence !== first + index) ||
         !RECORD_CLASSES.has(record.record_class) ||
         typeof record.payload !== "string") {
       return `invalid record at index ${index}`;
@@ -316,11 +320,12 @@ export function registerIngestRoutes(app, db, audit) {
           if (existingBatch.digest !== digest) throw new Error("BATCH_CONFLICT");
           return {
             agentId, accepted: 0, duplicates: existingBatch.record_count,
-            acknowledged: Math.max(current, existingBatch.last_sequence),
+            acknowledged: body.schema_version === 2 ? existingBatch.last_sequence :
+              Math.max(current, existingBatch.last_sequence),
           };
         }
 
-        if (body.first_sequence > current + 1) throw new Error("SEQUENCE_GAP");
+        if (body.schema_version === 1 && body.first_sequence > current + 1) throw new Error("SEQUENCE_GAP");
 
         const bySequence = db.prepare(
           "SELECT event_id, record_class, payload FROM agent_events " +
@@ -366,8 +371,10 @@ export function registerIngestRoutes(app, db, audit) {
           }
           accepted++;
         }
-        const acknowledged = Math.max(current, body.last_sequence);
-        db.prepare(
+        // Sparse batches acknowledge their own records and do not advance the v1 cursor.
+        const acknowledged = body.schema_version === 2 ? body.last_sequence :
+          Math.max(current, body.last_sequence);
+        if (body.schema_version === 1) db.prepare(
           `INSERT INTO agent_acknowledgements (agent_id, boot_id, acknowledged_sequence)
            VALUES (?, ?, ?)
            ON CONFLICT(agent_id, boot_id) DO UPDATE SET

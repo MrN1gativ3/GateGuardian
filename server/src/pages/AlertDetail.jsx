@@ -65,6 +65,8 @@ export default function AlertDetail() {
   if (!alert) return <Spinner />;
 
   const fields = alert.fields || {};
+  const techniques = [...new Set(String(fields.MITRE ?? "").split(",")
+    .filter((id) => /^T[0-9]{4}(\.[0-9]{3})?$/.test(id)))];
   const has = (keys) => keys.some((k) => fields[k] !== undefined && fields[k] !== "");
   const PROCESS_KEYS = [
     "PROCESS_PATH", "PROCESS_EXE", "PROCESS_EXE_NAME", "PARENT_COMM",
@@ -76,7 +78,7 @@ export default function AlertDetail() {
   ];
   const NETWORK_KEYS = ["NETWORK_PROTOCOL", "SRC_IP", "SRC_PORT", "DST_IP", "DST_PORT"];
   const RENDERED = new Set([
-    "COMMAND_LINE", "ARGS_TRUNCATED", ...PROCESS_KEYS, ...FILE_KEYS, ...NETWORK_KEYS,
+    "MITRE", "COMMAND_LINE", "ARGS_TRUNCATED", ...PROCESS_KEYS, ...FILE_KEYS, ...NETWORK_KEYS,
   ]);
   const extra = Object.entries(fields).filter(([k]) => !RENDERED.has(k));
 
@@ -165,6 +167,23 @@ export default function AlertDetail() {
               />
             </dl>
           </Panel>
+
+          {techniques.length > 0 && (
+            <Panel title="MITRE ATT&CK">
+              <ul className="flex flex-wrap gap-3 px-4 py-3 text-sm">
+                {techniques.map((id) => (
+                  <li key={id}>
+                    <a
+                      className="font-mono text-brand-400 underline"
+                      href={`https://attack.mitre.org/techniques/${id.replace(".", "/")}/`}
+                    >
+                      {id}
+                    </a>
+                  </li>
+                ))}
+              </ul>
+            </Panel>
+          )}
 
           {/* Process that caused it */}
           {has(PROCESS_KEYS) && (

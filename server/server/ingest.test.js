@@ -91,7 +91,7 @@ test("versioned batches acknowledge atomically and replay without duplicates", a
     }]), status: 400 },
     { payload: batch("gap", 5, [{ event_id: "gap-event" }]), status: 409 },
     { payload: { ...batch("version", 4, [{ event_id: "version-event" }]),
-                 schema_version: 2 }, status: 400 },
+                 schema_version: 3 }, status: 400 },
     { payload: batch("malformed", 4, [{ event_id: "" }]), status: 400 },
     { payload: batch("oversized", 4,
         Array.from({ length: 1001 }, (_, i) => ({ event_id: `large-${i}` }))),
@@ -356,7 +356,7 @@ test("forensic fields reach the dashboard", async () => {
       alerts: [{
         rule_id: "GGR-PROC-0003", RULE: "TEMP_EXECUTION", SEVERITY: "high",
         CONFIDENCE: "high", SOURCE: "process", OPERATION: "exec",
-        OUTCOME: "success", COMM: "payload",
+        OUTCOME: "success", COMM: "payload", MITRE: "T1059.004,T1105",
         EVENT_ID: "evt-1", MONOTONIC_NS: "999",
         TGID: "4242", PROCESS_START_NS: "123",
         COMMAND_LINE: "/tmp/payload --stage2 http://10.0.0.5/x",
@@ -394,6 +394,12 @@ test("forensic fields reach the dashboard", async () => {
   });
   assert.equal(detail.statusCode, 200);
   const f = detail.json().fields;
+  assert.equal(f.MITRE, "T1059.004,T1105");
+  const exported = await app.inject({
+    method: "GET", url: `/api/alerts/${row.id}/export`, headers: { cookie },
+  });
+  assert.equal(exported.statusCode, 200);
+  assert.equal(exported.json().alert.fields.MITRE, "T1059.004,T1105");
   assert.equal(f.COMMAND_LINE, "/tmp/payload --stage2 http://10.0.0.5/x");
   assert.equal(f.ARGS_TRUNCATED, "0");
   assert.equal(f.PROCESS_PATH, "/tmp/payload");
@@ -419,4 +425,46 @@ test("forensic fields reach the dashboard", async () => {
 
   await app.close();
   db.close();
+});
+
+test("sparse batches acknowledge only their own records across reboot and replay", async (t) => {
+  const { app, db } = buildServer({ dbPath: ":memory:", logger: false });
+  t.after(async () => { await app.close(); db.close(); });
+  const headers = agentToken(db);
+  const send = (payload) => app.inject({
+    method: "POST", url: "/api/v1/ingest/batches", headers, payload,
+  });
+  assert.equal((await send(batch("old", 1, [{ event_id: "old" }]))).statusCode, 200);
+
+  const old = batch("old", 1, [{ event_id: "old" }]);
+  const afterUpgrade = await send({ ...old, schema_version: 2, batch_id: "old-v2" });
+  assert.deepEqual(afterUpgrade.json(), {
+    ok: true, acknowledged_sequence: 1, accepted: 0, duplicates: 1,
+  });
+
+  const sparse = batch("sparse", 2, [
+    { event_id: "two", payload: "ALERT RULE_ID=[TEST] MONOTONIC_NS=[2] BOOT_ID=[boot-two]" },
+    { event_id: "five", sequence: 5,
+      payload: "ALERT RULE_ID=[TEST] MONOTONIC_NS=[5] BOOT_ID=[boot-two]" },
+  ], { schema_version: 2, boot_id: "boot-two", last_sequence: 5 });
+  const received = await send(sparse);
+  assert.equal(received.statusCode, 200, received.body);
+  assert.deepEqual(received.json(), {
+    ok: true, acknowledged_sequence: 5, accepted: 2, duplicates: 0,
+  });
+
+  const later = batch("later", 8, [
+    { event_id: "eight", payload: "ALERT RULE_ID=[TEST] MONOTONIC_NS=[8] BOOT_ID=[boot-two]" },
+  ], { schema_version: 2, boot_id: "boot-two" });
+  assert.equal((await send(later)).statusCode, 200);
+  assert.deepEqual((await send(sparse)).json(), {
+    ok: true, acknowledged_sequence: 5, accepted: 0, duplicates: 2,
+  });
+
+  const unordered = structuredClone(sparse);
+  unordered.batch_id = "unordered";
+  unordered.records[1].sequence = 2;
+  unordered.last_sequence = 2;
+  assert.equal((await send(unordered)).statusCode, 400);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM alerts").get().n, 4);
 });

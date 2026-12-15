@@ -837,3 +837,21 @@ high-confidence file detection rules.
   a two-machine quickstart. Live deployment is pending.
 - Fedora bundle build and automated tests passed, including admin access
   control and same-process links across synthetic records from two hosts.
+
+## 2026-12-16 — Rules library
+
+- Split the shipped rules into 12 files and added them alongside four examples
+  and custom rules in the dashboard. Editable sources live on disk.
+- Verified legacy migration across a server restart, editing and resetting
+  shipped rules, and validation of the enabled export.
+- Agent build, rule tests, server tests, and dashboard build passed.
+  Live deployment remains pending.
+
+## 2026-12-16 — Rule editor and dashboard signing
+
+- Added filename normalization and contextual GGR suggestions using the
+  compiler's field and operation tables.
+- Added admin-only pack signing, verification, revision history, audit logging,
+  and downloads. Endpoints still use manual signed-pack installation.
+- Verified signing against the standalone verifier. Browser and live Fedora
+  validation remain pending.

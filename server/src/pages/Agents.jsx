@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Link } from "react-router-dom";
+import { Link, useSearchParams } from "react-router-dom";
 import { api, formatBytes, formatRate, timeAgo } from "../api.js";
 import { useAuth, hasRole } from "../auth.jsx";
 import {
@@ -12,6 +12,8 @@ import {
 } from "../components/ui.jsx";
 
 export default function Agents() {
+  const [params, setParams] = useSearchParams();
+  const filter = params.get("filter") || "";
   const { user } = useAuth();
   const [data, setData] = useState(null);
   const [error, setError] = useState("");
@@ -37,6 +39,13 @@ export default function Agents() {
 
   const counts = { healthy: 0, degraded: 0, offline: 0 };
   for (const a of data.agents) counts[a.status]++;
+
+  const visible = data.agents.filter((agent) => {
+    if (filter === "drops") return agent.drops_total > 0;
+    if (filter === "older-policy") return data.latest_signed_revision != null &&
+      agent.pack_revision < data.latest_signed_revision;
+    return !filter || agent.status === filter;
+  });
 
   return (
     <div className="space-y-4 p-6">
@@ -65,19 +74,28 @@ export default function Agents() {
         <StatCard label="Offline" value={counts.offline} tone={counts.offline ? "critical" : "muted"} />
       </div>
 
+      <label className="flex items-center gap-2 text-sm text-zinc-300">
+        Fleet filter
+        <select value={filter} onChange={(event) => setParams(event.target.value ? { filter: event.target.value } : {})}
+          className="rounded border border-surface-600 bg-surface-900 p-2">
+          <option value="">All agents</option><option value="offline">Offline</option>
+          <option value="degraded">Degraded</option><option value="drops">Reported drops</option>
+          <option value="older-policy">Older than latest signed revision</option>
+        </select>
+      </label>
       <Panel>
         {data.agents.length === 0 ? (
           <EmptyState
             title="No agents yet"
             hint="Click “Enroll agent” to mint a token, then configure the agent with it"
           />
-        ) : (
-          <table className="w-full text-sm">
+        ) : visible.length === 0 ? <EmptyState title="No agents match this filter" /> : (
+          <div className="overflow-x-auto"><table className="w-full text-sm">
             <thead>
               <tr className="border-b border-surface-700 text-left text-xs uppercase tracking-wide text-zinc-500">
                 <th className="px-4 py-2.5 font-medium">Host</th>
                 <th className="px-2 py-2.5 font-medium">Status</th>
-                <th className="px-2 py-2.5 font-medium">Last contact</th>
+                <th className="px-2 py-2.5 font-medium">Heartbeat / telemetry</th>
                 <th className="px-2 py-2.5 font-medium">Components</th>
                 <th className="px-2 py-2.5 font-medium">CPU</th>
                 <th className="px-2 py-2.5 font-medium">Memory</th>
@@ -87,7 +105,7 @@ export default function Agents() {
               </tr>
             </thead>
             <tbody className="divide-y divide-surface-700/70">
-              {data.agents.map((a) => (
+              {visible.map((a) => (
                 <tr key={a.id} className="group hover:bg-surface-800/60">
                   <td className="px-4 py-2.5">
                     <Link
@@ -102,7 +120,8 @@ export default function Agents() {
                     <HealthBadge status={a.status} />
                   </td>
                   <td className="whitespace-nowrap px-2 py-2.5 text-xs text-zinc-400">
-                    {timeAgo(a.last_seen_at)}
+                    <div>Contact {timeAgo(a.last_seen_at)}</div>
+                    <div>Telemetry {a.last_telemetry_at ? timeAgo(a.last_telemetry_at) : "unavailable"}</div>
                   </td>
                   <td className="px-2 py-2.5">
                     <div className="flex gap-1">
@@ -130,13 +149,14 @@ export default function Agents() {
                   <td className="px-4 py-2.5 text-xs text-zinc-400">
                     <div>agent {a.agent_version || "—"}</div>
                     <div className="font-mono text-zinc-600">
-                      {a.rule_version || "—"} · pack r{a.pack_revision}
+                      {a.rule_version || "—"} · reported r{a.pack_revision}
+                      {data.latest_signed_revision != null && <div>Latest signed r{data.latest_signed_revision}</div>}
                     </div>
                   </td>
                 </tr>
               ))}
             </tbody>
-          </table>
+          </table></div>
         )}
       </Panel>
     </div>

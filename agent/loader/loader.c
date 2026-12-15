@@ -712,6 +712,11 @@ int main(int argc, char **argv)
         fprintf(stderr, "Cannot persist activated rule-pack revision\n");
         goto cleanup;
     }
+    fprintf(stderr, "GateGuardian active policy: revision=%" PRIu64 " hash=", rules.revision);
+    if (rule_pack_path)
+        for (size_t i = 0; i < sizeof(rules.source_hash); i++)
+            fprintf(stderr, "%02x", rules.source_hash[i]);
+    fputc('\n', stderr);
     if (processes) {
         if (block_memory_exec || exec_policy_count)
             fprintf(stderr,

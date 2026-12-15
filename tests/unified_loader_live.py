@@ -12,6 +12,8 @@ import time
 
 from process_memory_live import exercise_memory
 
+from builtin_rules import builtin_source
+
 ROOT = Path(__file__).resolve().parents[1]
 FIELD = re.compile(r"([A-Z_]+)=\[([^]]*)\]")
 
@@ -56,8 +58,10 @@ def main():
         with (directory / "events").open("w+") as events, (directory / "stats").open("w+") as stats:
             pack, key, public_key = (directory / name for name in ("test.ggp", "key", "public"))
             tool = ROOT / "agent/rules/ggrpack"
+            source = directory / "builtin.ggr"
+            source.write_text(builtin_source(), encoding="utf-8")
             subprocess.run([tool, "keygen", key, public_key], check=True)
-            subprocess.run([tool, "sign", ROOT / "rules/default.ggr", pack, key,
+            subprocess.run([tool, "sign", source, pack, key,
                             "unified-test", "1", "GateGuardian", time.strftime("%Y-%m-%d")],
                            check=True)
             monitor = subprocess.Popen([ROOT / "agent/loader/loader",

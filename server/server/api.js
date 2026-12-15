@@ -1,3 +1,4 @@
+import { transaction } from "./db.js";
 // Dashboard API: alerts, triage, fleet health, stats, audit, users.
 // All routes here require an authenticated dashboard session.
 
@@ -9,7 +10,11 @@ const STATUSES = ["open", "acknowledged", "closed"];
 const CLASSIFICATIONS = ["pending", "true_positive", "false_positive", "benign"];
 const HUNT_FIELDS = new Set([
   "FILE", "PATH", "NEW_PATH", "NAME", "NEW_NAME", "PROCESS_EXE", "ADDRESS", "PORT", "COMM", "EXE_NAME",
-  "TGID", "PROCESS_START_NS", "OUTCOME",
+  "TGID", "PROCESS_START_NS", "OUTCOME", "SOURCE", "WALL_MS", "PID", "UID", "GID",
+  "PPID", "PARENT_COMM", "EXE_INODE", "ARGS_TRUNCATED", "ARGV_PARTIAL",
+  "PROTOCOL", "FAMILY", "ADDRESS_ROLE", "RESULT", "SYSCALL_RET", "ERRNO", "SCOPE_ID",
+  "INODE", "DEV", "MODE", "FLAGS", "RENAME_FLAGS", "NEW_UID", "NEW_GID",
+  "PRIOR_LSM_RET", "CAPTURE_ERRORS",
 ]);
 
 // How long since the last heartbeat before an agent counts as offline.
@@ -47,32 +52,94 @@ export function registerApiRoutes(app, db) {
   app.get("/api/hunt", async (req, reply) => {
     if (!authed(req, reply) || !role(req, reply, "admin")) return;
     const query = typeof req.query.q === "string" ? req.query.q.trim() : "";
-    if (!query || query.length > 200) {
+    if (query.length > 200) {
       return reply.code(400).send({ error: "Enter an indicator of 1–200 characters" });
     }
+    let alert;
+    if (req.query.alert !== undefined) {
+      const id = Number(req.query.alert);
+      if (!Number.isSafeInteger(id) || id < 1) {
+        return reply.code(400).send({ error: "Invalid alert ID" });
+      }
+      alert = db.prepare(
+        "SELECT agent_id, host_id, tgid, process_start_ns, fields, steps, monotonic_ns FROM alerts WHERE id=?"
+      ).get(id);
+      if (!alert) return reply.code(404).send({ error: "Alert not found" });
+      alert.boot_id = parseJson(alert.fields, {})?.BOOT_ID;
+      if (req.query.ns !== undefined &&
+          ![alert.monotonic_ns, ...parseJson(alert.steps, []).map((step) => step.monotonic_ns)].includes(req.query.ns)) {
+        return reply.code(400).send({ error: "Timestamp is outside this alert evidence" });
+      }
+      if (!alert.agent_id || !alert.boot_id || (!req.query.ns && (!alert.tgid || !/^[1-9]\d*$/.test(alert.process_start_ns)))) {
+        return { groups: [], matches: 0, scanned: 0, pivot: true, identityUnavailable: true };
+      }
+    }
+    const { host, sensor, hours, hideLoopback } = req.query;
+    if ((host !== undefined && (typeof host !== "string" || host.length > 128)) ||
+        (sensor !== undefined && !["file", "process", "network"].includes(sensor)) ||
+        (hours !== undefined && !["1", "24", "168"].includes(hours)) ||
+        (hideLoopback !== undefined && hideLoopback !== "1")) {
+      return reply.code(400).send({ error: "Invalid Hunt filters" });
+    }
+    const conditions = ["record_class = 'event'"];
+    const args = [];
+    if (alert) {
+      conditions.push("agent_id=? AND boot_id=?");
+      args.push(alert.agent_id, alert.boot_id);
+    }
+    if (alert && req.query.ns) {
+      conditions.push("instr(payload, ?) > 0");
+      args.push(` MONOTONIC_NS=[${req.query.ns}]`);
+    }
+    if (host) {
+      conditions.push("agent_id IN (SELECT id FROM agents WHERE host_id=?)");
+      args.push(host);
+    }
+    if (sensor) {
+      // Older records may lack SOURCE. The runner only uploads these operations.
+      const legacy = { file: "'CREATE','WRITE_CHECK','DELETE','RENAME','CHMOD'",
+        process: "'EXEC'", network: "'CONNECT','ACCEPT','BIND'" };
+      conditions.push(`(instr(payload, ?) > 0 OR (instr(payload, ' SOURCE=[') = 0
+        AND substr(payload,1,instr(payload,' ')-1) IN (${legacy[sensor]})))`);
+      args.push(` SOURCE=[${sensor}]`);
+    }
+    if (hours) {
+      conditions.push("received_at >= ?");
+      args.push(Date.now() - Number(hours) * 3600000);
+    }
+    if (hideLoopback) {
+      conditions.push(
+        "(substr(payload,1,instr(payload,' ')-1) NOT IN ('CONNECT','ACCEPT','BIND') OR " +
+        "(payload NOT GLOB '* ADDRESS=[[]127.*' AND instr(payload,' ADDRESS=[::1]')=0 " +
+        "AND payload NOT GLOB '* ADDRESS=[[]::ffff:127.*'))"
+      );
+    }
+    const filter = conditions.join(" AND ");
     const events = db.prepare(
       `SELECT recent.id, recent.host_id, recent.boot_id, recent.received_at,
               recent.payload, agents.hostname
          FROM (SELECT id, agent_id, host_id, boot_id, received_at, payload
-                 FROM agent_events WHERE record_class = 'event'
+                 FROM agent_events WHERE ${filter}
                  ORDER BY id DESC LIMIT 5000) AS recent
          JOIN agents ON agents.id = recent.agent_id
         ORDER BY recent.id DESC`
-    ).all().map((row) => {
+    ).all(...args).map((row) => {
       const fields = Object.fromEntries(Array.from(
         row.payload.matchAll(/ ([A-Z0-9_]+)=\[([^\]]*)\]/g)
-      ).filter(([, key]) => HUNT_FIELDS.has(key)).map(([, key, value]) => [
+      ).filter(([, key]) => (HUNT_FIELDS.has(key) || /^ARGV\d{1,2}$/.test(key))).map(([, key, value]) => [
         key, value.replace(/\\x([0-9a-f]{2})/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16))),
       ]));
       const { payload, ...event } = row;
       return { ...event, operation: payload.split(" ", 1)[0], fields };
     });
     const indicator = query.toLowerCase();
-    const hits = events.filter(({ fields }) => [
+    const scoped = alert && !req.query.ns ? events.filter((event) => event.host_id === alert.host_id &&
+      event.fields.TGID === String(alert.tgid) && event.fields.PROCESS_START_NS === alert.process_start_ns) : events;
+    const hits = query ? scoped.filter(({ fields }) => [
       fields.FILE, fields.PATH, fields.NEW_PATH, fields.NAME, fields.NEW_NAME,
       fields.PROCESS_EXE, fields.ADDRESS,
       fields.COMM, fields.EXE_NAME,
-    ].some((value) => value?.toLowerCase().includes(indicator)));
+    ].some((value) => value?.toLowerCase().includes(indicator))) : scoped;
     const processKey = ({ host_id, boot_id, fields }) => {
       if (!/^[1-9]\d*$/.test(fields.TGID) || !/^[1-9]\d*$/.test(fields.PROCESS_START_NS)) return "";
       return JSON.stringify([host_id, boot_id, fields.TGID, fields.PROCESS_START_NS]);
@@ -88,7 +155,23 @@ export function registerApiRoutes(app, db) {
           processKey(event) === key).slice(0, 20) : [],
       });
     }
-    return { groups: [...groups.values()], matches: hits.length, scanned: events.length };
+    const hosts = db.prepare(`
+      SELECT host_id, hostname, sensors,
+        (SELECT received_at FROM agent_events WHERE agent_id=agents.id AND record_class='event'
+          ORDER BY id DESC LIMIT 1) AS last_event_at
+      FROM agents ORDER BY hostname, host_id
+    `).all().map(({ sensors, ...agent }) => {
+      const parsed = parseJson(sensors, []);
+      const reports = Array.isArray(parsed) ? parsed.filter(Boolean) : [];
+      const outbox = reports.find((item) => item.name === "outbox");
+      const hunt = reports.find((item) => item.name === "hunt");
+      const captures = reports.filter((item) => ["file", "process", "network"].includes(item.name));
+      return { ...agent, queued: outbox?.queued ?? null, outbox_drops: outbox?.drops ?? null,
+        rate_limited: hunt?.metrics?.rate_limited ?? null,
+        capture_drops: captures.length ? captures.reduce((sum, item) => sum + (Number(item.drops) || 0), 0) : null };
+    });
+    return { groups: [...groups.values()], matches: hits.length, scanned: events.length,
+      hosts, pivot: Boolean(alert) };
   });
 
   // --- overview stats -------------------------------------------------------
@@ -123,6 +206,13 @@ export function registerApiRoutes(app, db) {
       .get(since);
 
     const agents = fleetSummary(db);
+    const policy = db.prepare("SELECT revision FROM rule_packs ORDER BY revision DESC LIMIT 1").get();
+    const attention = {
+      severe_open: db.prepare("SELECT COUNT(*) AS n FROM alerts WHERE status='open' AND severity IN ('high','critical')").get().n,
+      offline: agents.offline,
+      drops: db.prepare("SELECT COUNT(*) AS n FROM agents WHERE drops_total>0").get().n,
+      older_policy: policy ? db.prepare("SELECT COUNT(*) AS n FROM agents WHERE pack_revision<?").get(policy.revision).n : 0,
+    };
     const topRules = db
       .prepare(
         `SELECT rule_id, rule_name, severity, COUNT(*) AS n
@@ -141,6 +231,7 @@ export function registerApiRoutes(app, db) {
         top_rules: topRules,
       },
       fleet: agents,
+      attention,
     };
   });
 
@@ -195,12 +286,22 @@ export function registerApiRoutes(app, db) {
     }
 
     const clause = where.length ? `WHERE ${where.join(" AND ")}` : "";
+    if (q.group === "rule-host") {
+      const groups = db.prepare(`SELECT rule_id, host_id, MAX(hostname) AS hostname,
+        COUNT(*) AS count, MIN(ts) AS first_seen, MAX(ts) AS last_seen
+        FROM alerts ${clause} GROUP BY rule_id, host_id
+        ORDER BY last_seen DESC LIMIT ? OFFSET ?`).all(...params, limit, offset);
+      const total = db.prepare(`SELECT COUNT(*) AS n FROM (
+        SELECT 1 FROM alerts ${clause} GROUP BY rule_id, host_id)`).get(...params).n;
+      return { groups, total, limit, offset };
+    }
     const total = db.prepare(`SELECT COUNT(*) AS n FROM alerts ${clause}`).get(...params).n;
     const rows = db
       .prepare(
         `SELECT id, ts, received_at, host_id, hostname, rule_id, rule_name, severity,
                 confidence, source, operation, outcome, comm, status, classification,
-                assignee_id, action_block, tgid, process_start_ns, fields
+                assignee_id, action_block, tgid, process_start_ns, fields,
+                1 + (SELECT COUNT(*) FROM alert_repeat_receipts WHERE alert_id=alerts.id) AS occurrences
          FROM alerts ${clause} ORDER BY ts DESC LIMIT ? OFFSET ?`
       )
       .all(...params, limit, offset);
@@ -215,6 +316,44 @@ export function registerApiRoutes(app, db) {
     });
 
     return { total, limit, offset, alerts };
+  });
+
+  app.get("/api/alert-exceptions", async (req, reply) => {
+    if (!authed(req, reply) || !role(req, reply, "admin")) return;
+    return { exceptions: db.prepare("SELECT * FROM alert_exceptions ORDER BY id DESC LIMIT 200").all() };
+  });
+  app.post("/api/alert-exceptions", async (req, reply) => {
+    if (!authed(req, reply) || !role(req, reply, "admin")) return;
+    const { alert_id, scope, reason, hours } = req.body ?? {};
+    if (!Number.isSafeInteger(alert_id) || !["host", "path", "user"].includes(scope) ||
+        typeof reason !== "string" || !reason.trim() || reason.length > 500 ||
+        !Number.isInteger(hours) || hours < 1 || hours > 720) {
+      return reply.code(400).send({ error: "Choose a scope, reason, and duration of 1–720 hours" });
+    }
+    const alert = db.prepare("SELECT rule_id, host_id, fields FROM alerts WHERE id=?").get(alert_id);
+    const fields = parseJson(alert?.fields, {});
+    const value = scope === "path" ? fields.PROCESS_EXE || fields.PROCESS_PATH : scope === "user" ? fields.USER : "";
+    if (!alert?.host_id || (scope !== "host" && (typeof value !== "string" || !value))) {
+      return reply.code(400).send({ error: "The alert lacks the selected scope" });
+    }
+    const id = transaction(db, () => {
+      const row = db.prepare(`INSERT INTO alert_exceptions
+        (rule_id,host_id,scope,value,reason,expires_at) VALUES (?,?,?,?,?,?)`)
+        .run(alert.rule_id, alert.host_id, scope, value, reason.trim(), Date.now() + hours * 3600000);
+      audit(db, req, "alert.exception.create", String(row.lastInsertRowid), reason.trim());
+      return Number(row.lastInsertRowid);
+    });
+    return reply.code(201).send({ id });
+  });
+  app.delete("/api/alert-exceptions/:id", async (req, reply) => {
+    if (!authed(req, reply) || !role(req, reply, "admin")) return;
+    const deleted = transaction(db, () => {
+      const row = db.prepare("DELETE FROM alert_exceptions WHERE id=?").run(req.params.id);
+      if (row.changes) audit(db, req, "alert.exception.delete", req.params.id);
+      return row.changes;
+    });
+    if (!deleted) return reply.code(404).send({ error: "Exception not found" });
+    return { ok: true };
   });
 
   app.get("/api/alerts/:id", async (req, reply) => {
@@ -234,6 +373,10 @@ export function registerApiRoutes(app, db) {
       )
       .all(alert.id);
     alert.notes = notes;
+    const repeats = db.prepare(`SELECT COUNT(*) AS count, MAX(received_at) AS last
+      FROM alert_repeat_receipts WHERE alert_id=?`).get(alert.id);
+    alert.occurrences = repeats.count + 1;
+    alert.last_occurrence_received_at = repeats.last ?? alert.received_at;
 
     // Related activity: same process lifetime on the same host within ±5 min.
     alert.related = db
@@ -253,6 +396,40 @@ export function registerApiRoutes(app, db) {
     alert.assignee = assignee?.username ?? null;
 
     return alert;
+  });
+
+  app.delete("/api/alerts/:id", async (req, reply) => {
+    if (!authed(req, reply) || !role(req, reply, "admin")) return;
+    const id = Number(req.params.id);
+    if (!Number.isSafeInteger(id) || id < 1) {
+      return reply.code(400).send({ error: "Invalid alert ID" });
+    }
+    const deleted = transaction(db, () => {
+      const result = db.prepare("DELETE FROM alerts WHERE id=?").run(id);
+      if (result.changes) audit(db, req, "alert.delete", String(id), "");
+      return Boolean(result.changes);
+    });
+    if (!deleted) return reply.code(404).send({ error: "Alert not found" });
+    return { ok: true };
+  });
+
+  app.post("/api/alerts/bulk-status", async (req, reply) => {
+    if (!authed(req, reply) || !role(req, reply, "analyst")) return;
+    const { ids, status } = req.body ?? {};
+    if (!Array.isArray(ids) || ids.length < 1 || ids.length > 200 ||
+        !ids.every((id) => Number.isSafeInteger(id) && id > 0) ||
+        !["acknowledged", "closed"].includes(status)) {
+      return reply.code(400).send({ error: "Select up to 200 alerts and a valid status" });
+    }
+    const unique = [...new Set(ids)];
+    const result = transaction(db, () => {
+      const change = db.prepare(`UPDATE alerts SET status=?, updated_at=?, updated_by=?
+        WHERE id IN (${unique.map(() => "?").join(",")}) AND status<>?`)
+        .run(status, Date.now(), req.user.id, ...unique, status);
+      if (change.changes) audit(db, req, "alert.bulk_status", status, unique.join(","));
+      return Number(change.changes);
+    });
+    return { updated: result };
   });
 
   app.patch("/api/alerts/:id", async (req, reply) => {
@@ -353,10 +530,12 @@ export function registerApiRoutes(app, db) {
   app.get("/api/agents", async (req, reply) => {
     if (!authed(req, reply)) return;
     const rows = db
-      .prepare("SELECT * FROM agents ORDER BY last_seen_at DESC")
+      .prepare(`SELECT agents.*, (SELECT MAX(received_at) FROM agent_events
+        WHERE agent_id=agents.id) AS last_telemetry_at FROM agents ORDER BY last_seen_at DESC`)
       .all()
       .map((a) => withAgentHealth(a));
-    return { agents: rows };
+    const latest = db.prepare("SELECT revision, library_hash FROM rule_packs ORDER BY revision DESC LIMIT 1").get();
+    return { agents: rows, latest_signed_revision: latest?.revision ?? null };
   });
 
   app.get("/api/agents/:id", async (req, reply) => {

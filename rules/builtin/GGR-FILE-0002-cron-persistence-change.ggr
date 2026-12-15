@@ -1,0 +1,7 @@
+version 1;
+
+rule CRON_PERSISTENCE_CHANGE {
+    Metadata { id "GGR-FILE-0002"; author "GateGuardian"; severity high; confidence high; mitre ["T1053.003"]; }
+    Match file { file.path = ["/etc/crontab", "/etc/cron.d/*"]; operation = ["create", "write", "rename"]; }
+    Action { alert; }
+}

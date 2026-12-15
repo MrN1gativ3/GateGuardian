@@ -8,7 +8,7 @@
     "dev": "concurrently -n api,ui -c yellow,cyan \"node server/index.js\" \"vite\"",
     "build": "vite build",
     "start": "node server/index.js",
-    "test": "node --test server/*.test.js",
+    "test": "python3 ../tools/gen_ggr_schema.py --check && node --test server/*.test.js",
     "seed": "node server/seed.js",
     "demo:heartbeat": "node server/demo-heartbeat.js"
   },

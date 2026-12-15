@@ -1,0 +1,7 @@
+version 1;
+
+rule SSH_AUTHORIZED_KEYS_CHANGE {
+    Metadata { id "GGR-FILE-0003"; author "GateGuardian"; severity high; confidence high; mitre ["T1098.004"]; }
+    Match file { file.name = "authorized_keys"; file.path = ["/root/.ssh/*", "/home/*/.ssh/*"]; operation = ["create", "write", "rename"]; }
+    Action { alert; }
+}

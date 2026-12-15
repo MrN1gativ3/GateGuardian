@@ -11,12 +11,16 @@
 set -eu
 
 CHECK_ONLY=0
+FRESH_TEST=0
 BUNDLE_ARG=""
 for arg in "$@"; do
   case "$arg" in
     --check) CHECK_ONLY=1 ;;
+    --fresh-test) FRESH_TEST=1 ;;
     -*) echo "unknown option: $arg" >&2; exit 2 ;;
-    *) BUNDLE_ARG=$arg ;;
+    *)
+      [ -z "$BUNDLE_ARG" ] || { echo "Provide one bundle path" >&2; exit 2; }
+      BUNDLE_ARG=$arg ;;
   esac
 done
 
@@ -122,9 +126,8 @@ TMP=""
 cleanup() {
   if [ -n "$TMP" ]; then rm -rf "$TMP"; fi
 }
-if [ "$CHECK_ONLY" -eq 0 ]; then
-  trap cleanup EXIT HUP INT TERM
-fi
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
 
 verify_payload() {
   [ -x "$1/agent/loader" ] || fail "invalid bundle: no agent loader"
@@ -163,7 +166,63 @@ if ! id gateguardian-server >/dev/null 2>&1; then
   useradd --system --home /var/lib/gateguardian/server --shell /usr/sbin/nologin gateguardian-server
 fi
 install -d -m 0755 /opt/gateguardian/releases
-systemctl stop gateguardian-agent.service gateguardian-server.service 2>/dev/null || true
+if [ "$FRESH_TEST" -eq 1 ]; then
+  systemctl stop gateguardian-agent.service gateguardian-server.service
+  if ! python3 - <<'PY'
+import sqlite3
+from pathlib import Path
+
+
+def configured_path(config, key, default):
+    path = Path(config)
+    value = default
+    if path.exists():
+        for line in path.read_text().splitlines():
+            name, separator, setting = line.partition("=")
+            if separator and name.strip() == key:
+                value = setting.strip().strip('"\'') or default
+    path = Path(value)
+    if not path.is_absolute():
+        raise ValueError(f"{key} must be an absolute path for --fresh-test")
+    return path
+
+
+def clear(path, statements):
+    if not path.exists():
+        return
+    with sqlite3.connect(path.as_uri() + "?mode=rw", uri=True) as db:
+        db.execute("PRAGMA foreign_keys=ON")
+        for statement in statements:
+            if statement == "DELETE FROM alert_repeat_receipts" and not db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='alert_repeat_receipts'"
+            ).fetchone():
+                continue
+            db.execute(statement)
+        db.commit()
+
+
+queue = configured_path("/etc/gateguardian/agent.env", "GG_QUEUE_PATH",
+                        "/var/lib/gateguardian/agent/alerts.db")
+database = configured_path("/etc/gateguardian/server.env", "GG_DB",
+                           "/var/lib/gateguardian/server/gateguardian.db")
+clear(queue, ["DELETE FROM alerts"])
+clear(database, [
+    "DELETE FROM alerts",
+    "DELETE FROM agent_events",
+    "DELETE FROM alert_repeat_receipts",
+    "DELETE FROM event_batches",
+    "UPDATE agents SET uptime_s=0, cpu_pct=0, mem_rss_bytes=0, event_rate=0, "
+    "drops_total=0, sensors='[]', last_error=''",
+])
+PY
+  then
+    systemctl start gateguardian-server.service gateguardian-agent.service
+    fail "test telemetry reset failed"
+  fi
+  note "Cleared local test telemetry, alerts, and pending uploads."
+else
+  systemctl stop gateguardian-agent.service gateguardian-server.service 2>/dev/null || true
+fi
 rm -rf "/opt/gateguardian/releases/$VERSION"
 cp -a "$PAYLOAD" "/opt/gateguardian/releases/$VERSION"
 ln -sfn "/opt/gateguardian/releases/$VERSION" /opt/gateguardian/current

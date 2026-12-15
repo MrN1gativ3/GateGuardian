@@ -83,6 +83,9 @@ Hunt searches the newest 5,000 received telemetry records using names, paths,
 and IP addresses. Each agent uploads up to two events per operation per second.
 The agent health counters show rate-limited events and outbox drops. File
 permission checks are attempts. Shared paths and IPs are pivots for review.
-Server-side expiry, executable hashes, and unattended fleet installation are
-pending. Enable telemetry on short-lived lab deployments because ingested
-events accumulate in server storage.
+Hunt events expire after seven days by default. Set `GG_HUNT_RETENTION_DAYS`
+in the server environment to change that window. Cleanup also keeps the
+newest 100,000 Hunt events by default. Set `GG_HUNT_MAX_RECORDS` to change
+that cap. Cleanup runs at startup and each minute. Alerts and delivery receipts
+have separate lifetimes. Executable hashes and unattended fleet installation
+are pending.

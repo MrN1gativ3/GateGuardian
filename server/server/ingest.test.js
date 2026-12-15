@@ -468,3 +468,31 @@ test("sparse batches acknowledge only their own records across reboot and replay
   assert.equal((await send(unordered)).statusCode, 400);
   assert.equal(db.prepare("SELECT COUNT(*) AS n FROM alerts").get().n, 4);
 });
+
+test("repeat receipts coalesce matching open alerts and exceptions expire", async (t) => {
+  const { app, db } = buildServer({ dbPath: ":memory:", logger: false });
+  t.after(async () => { await app.close(); db.close(); });
+  const headers = agentToken(db);
+  const send = (sequence, path, extra = "") => app.inject({
+    method: "POST", url: "/api/v1/ingest/batches", headers,
+    payload: batch(`repeat-${sequence}`, sequence, [{
+      event_id: `event-${sequence}`,
+      payload: `ALERT RULE_ID=[DEMO] MONOTONIC_NS=[${sequence}] TGID=[10] PROCESS_START_NS=[40] PROCESS_EXE=[${path}]${extra}`,
+    }]),
+  });
+  assert.equal((await send(1, "/usr/bin/demo")).statusCode, 200);
+  assert.equal((await send(2, "/usr/bin/demo")).statusCode, 200);
+  assert.equal((await send(2, "/usr/bin/demo")).json().duplicates, 1);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM alerts").get().n, 1);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM alert_repeat_receipts WHERE alert_id IS NOT NULL").get().n, 1);
+  db.exec("UPDATE alerts SET status='closed'");
+  const add = db.prepare("INSERT INTO alert_exceptions (rule_id,host_id,scope,value,reason,expires_at) VALUES ('DEMO','batch-host','path','/usr/bin/demo','test',?)");
+  add.run(Date.now() + 60000);
+  assert.equal((await send(3, "/usr/bin/demo")).statusCode, 200);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM alerts").get().n, 1);
+  assert.equal((await send(4, "/usr/bin/demo", " ACTION_BLOCK=[1]")).statusCode, 200);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM alerts").get().n, 2);
+  db.exec("UPDATE alert_exceptions SET expires_at=0");
+  assert.equal((await send(5, "/usr/bin/demo")).statusCode, 200);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM alerts").get().n, 3);
+});

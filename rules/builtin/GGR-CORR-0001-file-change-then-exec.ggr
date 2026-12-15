@@ -1,0 +1,8 @@
+version 1;
+
+rule FILE_CHANGE_THEN_EXEC {
+    Metadata { id "GGR-CORR-0001"; author "GateGuardian"; severity high; confidence high; mitre ["T1204.002"]; }
+    Match file { file.path = ["/tmp/*", "/dev/shm/*"]; operation = ["create", "write", "rename"]; }
+    Next process { process.path = ["/tmp/*", "/dev/shm/*"]; operation = "exec"; }
+    Action { alert; }
+}

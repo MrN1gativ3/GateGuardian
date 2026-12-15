@@ -1,0 +1,7 @@
+version 1;
+
+rule TEMP_EXECUTION {
+    Metadata { id "GGR-PROC-0003"; author "GateGuardian"; severity high; confidence medium; mitre ["T1204.002"]; }
+    Match process { process.path = ["/tmp/*", "/dev/shm/*"]; operation = "exec"; }
+    Action { alert; }
+}

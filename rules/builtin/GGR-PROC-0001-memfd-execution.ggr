@@ -1,0 +1,7 @@
+version 1;
+
+rule MEMFD_EXECUTION {
+    Metadata { id "GGR-PROC-0001"; author "GateGuardian"; severity high; confidence high; mitre ["T1620"]; }
+    Match process { process.name = "memfd:*"; operation = "exec"; }
+    Action { alert; }
+}

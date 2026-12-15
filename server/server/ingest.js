@@ -77,6 +77,7 @@ function normalizeAlert(rec, host, nowMs) {
     if (!/^[A-Z0-9_]+$/.test(k) || k.startsWith("EVIDENCE_") || k.startsWith("STEP_")) continue;
     fields[k] = v;
   }
+  if (host.boot_id) fields.BOOT_ID = host.boot_id;
 
   return {
     dedup_hash: dedupHash(host.host_id, host.boot_id, eventId, monotonicNs, ruleId,
@@ -122,7 +123,7 @@ function dedupHash(hostId, bootId, eventId, monotonicNs, ruleId, processStartNs,
 }
 
 function prepareAlertInsert(db) {
-  return db.prepare(
+  const insert = db.prepare(
     `INSERT OR IGNORE INTO alerts
      (dedup_hash, agent_id, host_id, hostname, ts, monotonic_ns, received_at, rule_id,
       rule_name, severity, confidence, author, action_alert, action_block, source,
@@ -133,6 +134,33 @@ function prepareAlertInsert(db) {
       @source, @operation, @outcome, @comm, @tgid, @process_start_ns, @pack_revision,
       @pack_hash, @evidence, @steps, @fields, @raw, @received_at)`
   );
+  const receipt = db.prepare("INSERT OR IGNORE INTO alert_repeat_receipts VALUES (?, ?, ?)");
+  const exception = db.prepare(`SELECT 1 FROM alert_exceptions WHERE rule_id=? AND host_id=?
+    AND expires_at>? AND (scope='host' OR (scope='path' AND value=?) OR (scope='user' AND value=?))
+    LIMIT 1`);
+  const existing = db.prepare("SELECT 1 FROM alerts WHERE dedup_hash=?");
+  const seen = db.prepare("SELECT 1 FROM alert_repeat_receipts WHERE dedup_hash=?");
+  const previous = db.prepare(`SELECT id FROM alerts WHERE agent_id=? AND host_id=?
+    AND rule_id=? AND source=? AND operation=? AND outcome=? AND pack_hash=? AND pack_revision=?
+    AND tgid=? AND process_start_ns=? AND json_extract(fields,'$.BOOT_ID')=?
+    AND action_block=0 AND status='open' AND received_at>=? ORDER BY received_at DESC,id DESC LIMIT 1`);
+  return { run(row) {
+    if (seen.get(row.dedup_hash) || existing.get(row.dedup_hash)) return { changes: 0 };
+    const fields = JSON.parse(row.fields);
+    if (!row.action_block && exception.get(row.rule_id, row.host_id, row.received_at,
+      fields.PROCESS_EXE || fields.PROCESS_PATH || "", fields.USER || "")) {
+      return receipt.run(row.dedup_hash, null, row.received_at);
+    }
+    if (!row.action_block && row.agent_id && fields.BOOT_ID && row.tgid &&
+        /^[1-9]\d*$/.test(row.process_start_ns)) {
+      const match = previous.get(row.agent_id, row.host_id, row.rule_id, row.source,
+        row.operation, row.outcome, row.pack_hash, row.pack_revision, row.tgid,
+        row.process_start_ns, fields.BOOT_ID, row.received_at - 60000);
+      if (match) return receipt.run(row.dedup_hash, match.id, row.received_at);
+    }
+    return insert.run(row);
+  } };
+
 }
 
 function validateBatch(body) {

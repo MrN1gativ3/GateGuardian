@@ -1,0 +1,7 @@
+version 1;
+
+rule SHELL_DOWNLOAD_COMMAND {
+    Metadata { id "GGR-PROC-0004"; author "GateGuardian"; severity high; confidence high; mitre ["T1059.004", "T1105"]; }
+    Match process { process.name = ["bash", "sh", "dash", "zsh"]; process.command_line = ["*curl *| sh*", "*curl *| bash*", "*wget *| sh*", "*wget *| bash*", "*curl *|sh*", "*curl *|bash*", "*wget *|sh*", "*wget *|bash*"]; operation = "exec"; }
+    Action { alert; }
+}

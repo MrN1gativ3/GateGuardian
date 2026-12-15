@@ -1,0 +1,8 @@
+version 1;
+
+rule MEMORY_EXEC_THEN_NETWORK {
+    Metadata { id "GGR-CORR-0003"; author "GateGuardian"; severity critical; confidence high; mitre ["T1620", "T1071"]; }
+    Match process { process.name = "memfd:*"; operation = "exec"; }
+    Next network { operation = "connect"; }
+    Action { alert; }
+}

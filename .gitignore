@@ -20,3 +20,6 @@ __pycache__/
 *~
 .vscode/
 .idea/
+
+# Personal live test launchers
+/tests/local/

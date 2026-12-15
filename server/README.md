@@ -56,3 +56,16 @@ rules you want active in the source you sign.
 For source checkouts, run `make agent/rules/ggrcheck` before using this page or
 running the server tests. Installed builds locate the bundled validator
 automatically. Set `GG_GGRCHECK` to an absolute compiler path for custom layouts.
+
+### Rule library
+
+The Rules page groups built-in, example, and custom GGR files. Built-in
+rules are selected for export on first start. Examples and new imports start
+disabled. Export the selected files for signing and deploy the signed pack to
+activate them on an agent.
+
+The server stores editable sources in `GG_RULES_DIR`, which defaults to the
+`rule-library` directory beside its SQLite database. Back up that directory
+with the database. Startup migrates existing custom sources and keeps their
+enabled settings. Upgrades preserve local edits. Reset restores the shipped
+source for a rule and keeps its enabled setting.

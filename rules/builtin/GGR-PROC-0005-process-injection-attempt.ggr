@@ -1,0 +1,7 @@
+version 1;
+
+rule PROCESS_INJECTION_ATTEMPT {
+    Metadata { id "GGR-PROC-0005"; author "GateGuardian"; severity high; confidence medium; mitre ["T1055"]; }
+    Match process { operation = ["ptrace", "process_vm_write"]; }
+    Action { alert; }
+}

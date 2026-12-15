@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { hashPassword } from "./auth.js";
+import { createSession, hashPassword } from "./auth.js";
 import { buildServer } from "./index.js";
 
 test("Hunt searches across hosts and joins only the same process and boot", async (t) => {
@@ -43,6 +43,15 @@ test("Hunt searches across hosts and joins only the same process and boot", asyn
     assert.deepEqual(related.map((event) => event.operation), ["CONNECT", "CREATE"]);
     assert.ok(related.every((event) => event.host_id === hit.host_id && event.boot_id === hit.boot_id));
   }
+  const admin = { cookie: await login("admin") };
+  const filtered = await app.inject({ url: "/api/hunt?host=one&sensor=network", headers: admin });
+  assert.equal(filtered.statusCode, 200);
+  assert.equal(filtered.json().scanned, 1);
+  assert.equal(filtered.json().groups[0].hit.host_id, "one");
+  assert.equal((await app.inject({
+    url: "/api/hunt?host=one&sensor=network&hideLoopback=1", headers: admin,
+  })).json().scanned, 0);
+  assert.equal((await app.inject({ url: "/api/hunt?hours=1", headers: admin })).json().scanned, 0);
   const byName = await app.inject({
     url: "/api/hunt?q=basename-demo", headers: { cookie: await login("admin") },
   });
@@ -89,4 +98,23 @@ test("an administrator can create a replacement token bound to an agent", async 
   assert.ok(enrollmentRow.expires_at > Date.now());
   await app.close();
   db.close();
+});
+
+test("only admins can delete alerts and the deletion is audited", async (t) => {
+  const { app, db } = buildServer({ dbPath: ":memory:", logger: false });
+  t.after(async () => { await app.close(); db.close(); });
+  const alert = db.prepare(
+    "INSERT INTO alerts (dedup_hash,ts,received_at,rule_id,severity,updated_at) VALUES ('demo',1,1,'DEMO','info',1)"
+  ).run();
+  const url = `/api/alerts/${alert.lastInsertRowid}`;
+  const headers = (role) => {
+    const user = db.prepare("INSERT INTO users (username,password_hash,role,created_at) VALUES (?,?,?,0)")
+      .run(role, "unused", role);
+    return { cookie: `gg_session=${createSession(db, Number(user.lastInsertRowid))}` };
+  };
+  assert.equal((await app.inject({ method: "DELETE", url, headers: headers("analyst") })).statusCode, 403);
+  const admin = headers("admin");
+  assert.equal((await app.inject({ method: "DELETE", url, headers: admin })).statusCode, 200);
+  assert.equal((await app.inject({ method: "GET", url, headers: admin })).statusCode, 404);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM audit_log WHERE action='alert.delete'").get().n, 1);
 });

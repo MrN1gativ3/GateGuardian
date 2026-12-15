@@ -55,7 +55,7 @@ GateGuardian is currently focused on building the core telemetry and event colle
   - bounded correlation state
 - GGR rule language  **✅Core complete**
   - rule validation and compilation
-  - 14 default detection rules
+  - 12 shipped detection rules
   - signed rule packs and rollback protection
 - Alerting  **✅Done**
 - Response  **⏳Limited**
@@ -82,7 +82,9 @@ GateGuardian is currently focused on building the core telemetry and event colle
 
 ## Build & Run
 
-🚧 **Coming soon.** Build and run instructions will be added once GateGuardian reaches a stage where it can actually be used end to end — until then, treat this repository as a work in progress rather than something you can deploy.
+See [installation](docs/install.md) for release bundles, setup, upgrades,
+and removal. See [writing detections](docs/detection-engineering.md) for GGR
+examples and the signed-pack workflow.
 
 ## License
 

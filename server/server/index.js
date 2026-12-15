@@ -27,6 +27,7 @@ import {
   SESSION_COOKIE,
 } from "./auth.js";
 import { registerRuleRoutes } from "./rules.js";
+import { startHuntRetention } from "./retention.js";
 import { registerApiRoutes } from "./api.js";
 import { registerIngestRoutes } from "./ingest.js";
 import { registerEnrollmentRoutes } from "./enrollment.js";
@@ -155,9 +156,10 @@ export function buildServer({ dbPath = DB_PATH, logger = undefined,
   // --- domain routes --------------------------------------------------------
 
   registerApiRoutes(app, db);
-  registerRuleRoutes(app, db);
+  registerRuleRoutes(app, db, dbPath);
   registerIngestRoutes(app, db, audit);
   registerEnrollmentRoutes(app, db, audit, enrollment);
+  if (dbPath !== ":memory:") startHuntRetention(app, db);
 
   // --- static UI ------------------------------------------------------------
 

@@ -1,3 +1,4 @@
+import { useAuth, hasRole } from "../auth.jsx";
 import { useEffect, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { api, qs, timeAgo, formatTime } from "../api.js";
@@ -15,12 +16,18 @@ const STATUS_OPTIONS = ["open", "acknowledged", "closed"];
 const PAGE_SIZE = 50;
 
 export default function Alerts() {
+  const { user } = useAuth();
+  const canTriage = hasRole(user, "analyst");
+  const [selected, setSelected] = useState([]);
+  const [refresh, setRefresh] = useState(0);
+  const [updating, setUpdating] = useState(false);
   const [params, setParams] = useSearchParams();
   const [data, setData] = useState(null);
   const [error, setError] = useState("");
   const [agents, setAgents] = useState([]);
   const [search, setSearch] = useState(params.get("q") || "");
 
+  const grouped = params.get("group") === "rule-host";
   const filters = {
     severity: params.getAll("severity"),
     status: params.getAll("status"),
@@ -51,6 +58,8 @@ export default function Alerts() {
   useEffect(() => {
     let live = true;
     setError("");
+    setData(null);
+    setSelected([]);
     api
       .get(
         "/api/alerts" +
@@ -60,6 +69,7 @@ export default function Alerts() {
             rule_id: filters.rule_id,
             host_id: filters.host_id,
             q: filters.q,
+            group: grouped ? "rule-host" : "",
             limit: PAGE_SIZE,
             offset: filters.offset,
           })
@@ -69,11 +79,24 @@ export default function Alerts() {
     return () => {
       live = false;
     };
-  }, [params]);
+  }, [params, refresh]);
 
   useEffect(() => {
     api.get("/api/agents").then((d) => setAgents(d.agents)).catch(() => {});
   }, []);
+
+  async function bulkStatus(status) {
+    setUpdating(true);
+    setError("");
+    try {
+      await api.post("/api/alerts/bulk-status", { ids: selected, status });
+      setRefresh((value) => value + 1);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setUpdating(false);
+    }
+  }
 
   const activeFilterCount =
     filters.severity.length +
@@ -114,6 +137,17 @@ export default function Alerts() {
       </header>
 
       <div className="flex flex-wrap items-center gap-4">
+        <button type="button" aria-pressed={grouped} onClick={() => setFilter("group", grouped ? "" : "rule-host")}
+          className="rounded border border-surface-600 px-2 py-1 text-xs text-zinc-200">
+          {grouped ? "Show individual alerts" : "Group by rule and host"}
+        </button>
+        {canTriage && selected.length > 0 && (
+          <div className="flex items-center gap-2 text-xs text-zinc-300">
+            <span>{selected.length} selected</span>
+            <button type="button" disabled={updating} onClick={() => bulkStatus("acknowledged")}>Acknowledge selected</button>
+            <button type="button" disabled={updating} onClick={() => bulkStatus("closed")}>Close selected</button>
+          </div>
+        )}
         {/* Severity toggles */}
         <div className="flex items-center gap-1.5">
           <span className="mr-1 text-xs font-medium uppercase tracking-wide text-zinc-500">
@@ -195,14 +229,30 @@ export default function Alerts() {
       {error && <ErrorNote>{error}</ErrorNote>}
       {!data && !error && <Spinner />}
 
-      {data && (
+      {data && (grouped ? Array.isArray(data.groups) : Array.isArray(data.alerts)) && (
         <div className="overflow-hidden rounded-lg border border-surface-700 bg-surface-900">
-          {data.alerts.length === 0 ? (
+          {grouped ? (
+            <div className="divide-y divide-surface-700">
+              {data.groups.length === 0 && <EmptyState title="No matching groups" />}
+              {data.groups.map((group) => (
+                <Link key={JSON.stringify([group.rule_id, group.host_id])} className="block p-3 text-sm hover:bg-surface-800"
+                  to={`/alerts${qs({ severity: filters.severity, status: filters.status, q: filters.q,
+                    rule_id: group.rule_id, host_id: group.host_id })}`}>
+                  <span className="font-mono text-brand-400">{group.rule_id}</span>
+                  <span className="ml-2 text-zinc-200">{group.hostname || group.host_id} · {group.count} alerts</span>
+                  <span className="block text-xs text-zinc-400">First {formatTime(group.first_seen)} · Last {formatTime(group.last_seen)}</span>
+                </Link>
+              ))}
+            </div>
+          ) : data.alerts.length === 0 ? (
             <EmptyState title="No alerts match these filters" />
           ) : (
             <table className="w-full text-sm">
               <thead>
                 <tr className="border-b border-surface-700 text-left text-xs uppercase tracking-wide text-zinc-500">
+                  {canTriage && <th scope="col" className="px-2"><input type="checkbox" aria-label="Select all visible alerts"
+                    checked={selected.length === data.alerts.length}
+                    onChange={(event) => setSelected(event.target.checked ? data.alerts.map((alert) => alert.id) : [])} /></th>}
                   <th className="px-4 py-2.5 font-medium">Time</th>
                   <th className="px-2 py-2.5 font-medium">Severity</th>
                   <th className="px-2 py-2.5 font-medium">Rule</th>
@@ -215,6 +265,10 @@ export default function Alerts() {
               <tbody className="divide-y divide-surface-700/70">
                 {data.alerts.map((a) => (
                   <tr key={a.id} className="group hover:bg-surface-800/60">
+                    {canTriage && <td className="px-2"><input type="checkbox" aria-label={`Select alert ${a.id}`}
+                      checked={selected.includes(a.id)}
+                      onChange={(event) => setSelected((ids) => event.target.checked
+                        ? [...ids, a.id] : ids.filter((id) => id !== a.id))} /></td>}
                     <td className="whitespace-nowrap px-4 py-2.5 font-mono text-xs text-zinc-500">
                       {formatTime(a.ts)}
                     </td>
@@ -229,6 +283,7 @@ export default function Alerts() {
                         {a.rule_name}
                       </Link>
                       <span className="font-mono text-xs text-zinc-500">{a.rule_id}</span>
+                      {a.occurrences > 1 && <span className="ml-2 text-xs text-zinc-400">{a.occurrences} occurrences</span>}
                     </td>
                     <td className="max-w-md px-2 py-2.5">
                       <div className="font-mono text-xs text-zinc-300">{a.comm || "—"}</div>

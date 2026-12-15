@@ -107,7 +107,9 @@ rule-pack-test: $(RULES_DIR)/rule_pack_test
 rule-tests: rule-pack-test
 
 rule-parity-test: $(RULES_DIR)/rule_parity_test
-	./$(RULES_DIR)/rule_parity_test
+	@set -eu; combined=$$(mktemp); trap 'rm -f "$$combined"' EXIT; \
+		python3 tests/builtin_rules.py > "$$combined"; \
+		./$(RULES_DIR)/rule_parity_test "$$combined"
 
 rule-tests: rule-parity-test
 
@@ -189,3 +191,9 @@ $(RULES_DIR)/rule_compile_test: $(RULES_DIR)/rule_compile_test.c $(RULES_DIR)/ru
 .PHONY: all clean rule-parse-test rule-compile-test rule-engine-test \
 	rule-sequence-test rule-pack-test rule-parity-test rule-runtime-test \
 	alert-test rule-files-test link-health-test ggrpack-cli-test rule-tests
+
+.PHONY: ggr-schema-check
+ggr-schema-check:
+	python3 tools/gen_ggr_schema.py --check
+
+rule-tests: ggr-schema-check

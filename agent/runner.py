@@ -362,6 +362,8 @@ class Reporter:
         self.last_cpu_ticks: int | None = None
         self.output_records = 0
         self.dropped_alerts = 0
+        self.pack_revision = 0
+        self.pack_hash = ""
         self.collector_exit: int | None = None
         self.component_metrics: dict[str, dict[str, int]] = {}
         self.last_error = ""
@@ -488,6 +490,12 @@ class Reporter:
                 self.last_error = f"outbox: {error}"[:1024]
 
     def observe_diagnostic(self, line: str) -> None:
+        policy = re.fullmatch(r"GateGuardian active policy: revision=(\d+) hash=([0-9a-f]{64})?", line)
+        if policy:
+            with self.lock:
+                self.pack_revision = int(policy[1])
+                self.pack_hash = policy[2] or ""
+            return
         if line.startswith("Sensor integrity failure:"):
             with self.lock:
                 self.last_error = line[:1024]
@@ -513,6 +521,7 @@ class Reporter:
         cpu, rss = self.resources()
         queued = self.outbox.count()
         with self.lock:
+            revision, pack_hash = self.pack_revision, self.pack_hash
             error = self.last_error
             dropped_alerts = self.dropped_alerts
             collector_exit = self.collector_exit
@@ -554,6 +563,8 @@ class Reporter:
             "boot_id": self.boot,
             "agent_version": "0.1.0-beta.1",
             "rule_version": "ggr-v1",
+            "pack_revision": revision,
+            "pack_hash": pack_hash,
             "uptime_s": int(time.monotonic() - self.started),
             "cpu_pct": cpu,
             "mem_rss_bytes": rss,

@@ -4,6 +4,8 @@ import subprocess
 import tempfile
 
 
+from builtin_rules import builtin_source
+
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 TOOL = ROOT / "agent/rules/ggrpack"
 
@@ -25,10 +27,12 @@ def main() -> None:
         private_key = directory / "private.key"
         public_key = directory / "public.key"
         pack = directory / "rules.ggp"
+        source = directory / "builtin.ggr"
+        source.write_text(builtin_source(), encoding="utf-8")
         run("keygen", private_key, public_key)
         run(
             "sign",
-            ROOT / "rules/default.ggr",
+            source,
             pack,
             private_key,
             "default-rules",
@@ -45,7 +49,7 @@ def main() -> None:
         run("keygen", private_key, directory / "unused-public.key", success=False)
         run(
             "sign",
-            ROOT / "rules/default.ggr",
+            source,
             pack,
             private_key,
             "default-rules",

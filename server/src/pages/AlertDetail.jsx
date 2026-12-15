@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { Link, useParams } from "react-router-dom";
+import { Link, useNavigate, useParams } from "react-router-dom";
 import { api, formatSinceBoot, formatTime, offsetFrom, timeAgo, wallClockAt } from "../api.js";
 import { useAuth, hasRole } from "../auth.jsx";
 import {
@@ -16,12 +16,17 @@ const CLASSIFICATIONS = ["pending", "true_positive", "false_positive", "benign"]
 
 export default function AlertDetail() {
   const { id } = useParams();
+  const navigate = useNavigate();
   const { user } = useAuth();
   const canTriage = hasRole(user, "analyst");
 
   const [alert, setAlert] = useState(null);
   const [error, setError] = useState("");
   const [note, setNote] = useState("");
+  const [exceptionScope, setExceptionScope] = useState("host");
+  const [exceptionReason, setExceptionReason] = useState("");
+  const [exceptionHours, setExceptionHours] = useState("24");
+  const [exceptionNotice, setExceptionNotice] = useState("");
   const [saving, setSaving] = useState(false);
 
   const load = useCallback(() => {
@@ -45,6 +50,19 @@ export default function AlertDetail() {
       setSaving(false);
     }
   };
+
+  async function deleteAlert() {
+    if (!window.confirm("Permanently delete this alert and its notes?")) return;
+    setSaving(true);
+    setError("");
+    try {
+      await api.delete(`/api/alerts/${id}`);
+      navigate("/alerts", { replace: true });
+    } catch (err) {
+      setError(err.message);
+      setSaving(false);
+    }
+  }
 
   const addNote = async (e) => {
     e.preventDefault();
@@ -109,9 +127,55 @@ export default function AlertDetail() {
           >
             Export JSON
           </a>
+          {hasRole(user, "admin") && (
+            <Link to={`/hunt?alert=${id}`}
+              className="rounded-md border border-surface-600 px-3 py-1.5 text-sm text-zinc-300 hover:bg-surface-700">
+              Investigate in Hunt
+            </Link>
+          )}
+          {hasRole(user, "admin") && (
+            <button type="button" disabled={saving} onClick={deleteAlert}
+              className="rounded-md border border-surface-600 px-3 py-1.5 text-sm text-red-300 hover:bg-surface-700 disabled:opacity-50">
+              Delete alert
+            </button>
+          )}
         </div>
       </header>
 
+      {alert.occurrences > 1 && (
+        <p className="text-sm text-zinc-300">
+          {alert.occurrences} occurrences · First received {formatTime(alert.received_at)} · Last received {formatTime(alert.last_occurrence_received_at)}
+        </p>
+      )}
+      {hasRole(user, "admin") && alert.host_id && !alert.action_block && (
+        <details className="rounded-md border border-surface-700 bg-surface-900 p-3 text-sm">
+          <summary className="cursor-pointer">Create alert exception</summary>
+          <p className="mt-2 text-xs text-zinc-400">Suppress future dashboard alerts for this rule on this host until expiry.</p>
+          <form className="mt-2 flex flex-wrap items-end gap-2" onSubmit={async (event) => {
+            event.preventDefault();
+            setSaving(true); setError(""); setExceptionNotice("");
+            try {
+              await api.post("/api/alert-exceptions", {
+                alert_id: Number(id), scope: exceptionScope, reason: exceptionReason, hours: Number(exceptionHours),
+              });
+              setExceptionReason(""); setExceptionNotice("Exception saved.");
+            } catch (err) { setError(err.message); }
+            finally { setSaving(false); }
+          }}>
+            <label>Scope <select className="bg-surface-800 p-1" value={exceptionScope} onChange={(event) => setExceptionScope(event.target.value)}>
+              <option value="host">This host</option>
+              {(fields.PROCESS_EXE || fields.PROCESS_PATH) && <option value="path">This executable on this host</option>}
+              {fields.USER && <option value="user">This user on this host</option>}
+            </select></label>
+            <label>Hours <input className="w-20 bg-surface-800 p-1" required type="number" min={1} max={720} value={exceptionHours}
+              onChange={(event) => setExceptionHours(event.target.value)} /></label>
+            <label>Reason <input className="bg-surface-800 p-1" required maxLength={500} value={exceptionReason}
+              onChange={(event) => setExceptionReason(event.target.value)} /></label>
+            <button type="submit" disabled={saving} className="rounded border border-surface-600 px-2 py-1">Save exception</button>
+          </form>
+          {exceptionNotice && <p role="status" className="mt-2 text-emerald-300">{exceptionNotice}</p>}
+        </details>
+      )}
       {error && <ErrorNote>{error}</ErrorNote>}
 
       <div className="grid gap-4 lg:grid-cols-3">
@@ -264,11 +328,13 @@ export default function AlertDetail() {
                   time={formatTime(alert.ts)}
                   sub={uptimeLabel(alert.monotonic_ns)}
                   primary
+                  href={hasRole(user, "admin") && alert.monotonic_ns ? `/hunt?alert=${id}&ns=${alert.monotonic_ns}` : undefined}
                 />
                 {alert.steps.map((s, i) => (
                   <TimelineStep
                     key={i}
                     label={`Stage ${s.index} evidence`}
+                    href={hasRole(user, "admin") ? `/hunt?alert=${id}&ns=${s.monotonic_ns}` : undefined}
                     time={wallText(alert, s.monotonic_ns)}
                     sub={offsetFrom(alert, s.monotonic_ns) || undefined}
                   />
@@ -507,7 +573,7 @@ function Label({ children }) {
   );
 }
 
-function TimelineStep({ label, time, sub, primary }) {
+function TimelineStep({ label, time, sub, primary, href }) {
   return (
     <li className="relative">
       <span
@@ -515,7 +581,7 @@ function TimelineStep({ label, time, sub, primary }) {
           primary ? "bg-brand-500" : "bg-surface-600"
         }`}
       />
-      <div className="text-sm text-zinc-300">{label}</div>
+      <div className="text-sm text-zinc-300">{href ? <Link className="text-brand-400 hover:underline" to={href}>{label}</Link> : label}</div>
       <div className="text-xs text-zinc-500">
         {time}
         {sub && <span className="font-mono"> · {sub}</span>}

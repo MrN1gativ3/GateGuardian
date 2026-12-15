@@ -13,4 +13,4 @@ with the signed pack, trusted public key, and revision state. See
 [Signed rule packs](../../docs/rule-packs.md). The agent starts collecting
 telemetry with zero active GGR rules when no pack is configured.
 
-`../default.ggr` is a reference bundle available for explicit deployment.
+`../builtin/` contains reference rules available for explicit deployment.

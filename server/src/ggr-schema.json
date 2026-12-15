@@ -1,0 +1,71 @@
+{
+  "file": {
+    "fields": {
+      "operation": "STRING",
+      "file.name": "STRING",
+      "file.path": "PATH",
+      "file.owner": "STRING",
+      "file.executable": "BOOL",
+      "process.name": "STRING",
+      "process.path": "PATH",
+      "process.command_line": "STRING",
+      "process.user": "STRING"
+    },
+    "operations": [
+      "open",
+      "read",
+      "write",
+      "create",
+      "delete",
+      "rename",
+      "link",
+      "symlink",
+      "mkdir",
+      "rmdir",
+      "chmod",
+      "chown",
+      "truncate"
+    ]
+  },
+  "process": {
+    "fields": {
+      "operation": "STRING",
+      "process.name": "STRING",
+      "process.path": "PATH",
+      "process.command_line": "STRING",
+      "process.parent_name": "STRING",
+      "process.parent_path": "PATH",
+      "process.user": "STRING"
+    },
+    "operations": [
+      "fork",
+      "exec",
+      "exit",
+      "ptrace",
+      "process_vm_write",
+      "mmap",
+      "mprotect",
+      "pkey_mprotect",
+      "munmap"
+    ]
+  },
+  "network": {
+    "fields": {
+      "operation": "STRING",
+      "process.name": "STRING",
+      "process.path": "PATH",
+      "process.command_line": "STRING",
+      "process.user": "STRING",
+      "network.protocol": "STRING",
+      "network.source_ip": "STRING",
+      "network.source_port": "INTEGER",
+      "network.destination_ip": "STRING",
+      "network.destination_port": "INTEGER"
+    },
+    "operations": [
+      "connect",
+      "bind",
+      "accept"
+    ]
+  }
+}

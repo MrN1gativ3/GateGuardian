@@ -1,0 +1,8 @@
+version 1;
+
+rule SYSTEMD_PERSISTENCE_CHANGE {
+    Metadata { id "GGR-FILE-0001"; author "GateGuardian"; severity high; confidence high; mitre ["T1543.002"]; }
+    Match file { file.name = "*.service"; file.path = "/etc/systemd/system/*"; operation = ["create", "write", "rename"]; }
+    Exclude file { process.name = "systemctl"; }
+    Action { alert; }
+}

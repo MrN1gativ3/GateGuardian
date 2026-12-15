@@ -9,7 +9,7 @@
 Validate one or more rule files before activation:
 
 ```text
-agent/rules/ggrcheck rules/default.ggr rules/examples/file.ggr
+agent/rules/ggrcheck rules/builtin/*.ggr rules/examples/file.ggr
 ```
 
 ## Goal

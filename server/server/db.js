@@ -127,6 +127,23 @@ CREATE INDEX IF NOT EXISTS idx_alerts_agent ON alerts(agent_id, ts DESC);
 CREATE INDEX IF NOT EXISTS idx_alerts_severity ON alerts(severity, ts DESC);
 CREATE INDEX IF NOT EXISTS idx_alerts_status ON alerts(status, ts DESC);
 
+CREATE TABLE IF NOT EXISTS alert_exceptions (
+  id INTEGER PRIMARY KEY,
+  rule_id TEXT NOT NULL,
+  host_id TEXT NOT NULL,
+  scope TEXT NOT NULL CHECK(scope IN ('host','path','user')),
+  value TEXT NOT NULL,
+  reason TEXT NOT NULL,
+  expires_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_alert_exceptions_lookup ON alert_exceptions(rule_id,host_id,expires_at);
+CREATE TABLE IF NOT EXISTS alert_repeat_receipts (
+  dedup_hash TEXT PRIMARY KEY,
+  alert_id INTEGER REFERENCES alerts(id) ON DELETE SET NULL,
+  received_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_alert_repeat_receipts_alert ON alert_repeat_receipts(alert_id);
+
 CREATE TABLE IF NOT EXISTS event_batches (
   id             INTEGER PRIMARY KEY AUTOINCREMENT,
   agent_id       INTEGER NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
@@ -155,6 +172,7 @@ CREATE TABLE IF NOT EXISTS agent_events (
 );
 CREATE INDEX IF NOT EXISTS idx_agent_events_time ON agent_events(agent_id, received_at);
 CREATE INDEX IF NOT EXISTS idx_agent_events_class ON agent_events(record_class, id);
+CREATE INDEX IF NOT EXISTS idx_agent_events_retention ON agent_events(received_at, id) WHERE record_class = 'event';
 
 CREATE TABLE IF NOT EXISTS agent_acknowledgements (
   agent_id             INTEGER NOT NULL REFERENCES agents(id) ON DELETE CASCADE,

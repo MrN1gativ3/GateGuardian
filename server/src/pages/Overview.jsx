@@ -76,6 +76,23 @@ export default function Overview() {
         </p>
       </header>
 
+      {data.attention && (
+        <Panel title="Needs attention">
+          <div className="grid gap-2 p-3 sm:grid-cols-2 xl:grid-cols-4">
+            {[
+              ["Open high or critical", "severe_open", "/alerts?status=open&severity=high&severity=critical"],
+              ["Offline agents", "offline", "/agents?filter=offline"],
+              ["Agents reporting drops", "drops", "/agents?filter=drops"],
+              ["Older reported policy", "older_policy", "/agents?filter=older-policy"],
+            ].map(([label, key, to]) => (
+              <Link key={key} to={to} className="rounded-md border border-surface-700 p-3 hover:border-brand-500">
+                <span className="block text-lg font-semibold text-zinc-100">{data.attention[key]}</span>
+                <span className="text-xs text-zinc-400">{label}</span>
+              </Link>
+            ))}
+          </div>
+        </Panel>
+      )}
       {/* KPI row */}
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-6">
         <StatCard
